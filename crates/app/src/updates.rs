@@ -97,7 +97,7 @@ const FIRST_CHECK: Duration = Duration::from_secs(10);
 /// A check the person asked for shows its spinner at least this long, so the answer does not flash.
 const MIN_BUSY: Duration = Duration::from_millis(600);
 /// The latest release of the public repo, for package installs.
-const LATEST: &str = "https://api.github.com/repos/daedlock/hyperbox/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/RadiatorTwo/hyperbox/releases/latest";
 /// "What's new" shows at most this many lines.
 const NOTE_LINES: usize = 5;
 

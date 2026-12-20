@@ -13,7 +13,7 @@
 #
 # Environment (all optional):
 #   HYPERBOX_VERSION=X.Y.Z      install this release, not the latest (the same as --version)
-#   HYPERBOX_RELEASE_BASE_URL   a mirror of https://github.com/daedlock/hyperbox/releases, with
+#   HYPERBOX_RELEASE_BASE_URL   a mirror of https://github.com/RadiatorTwo/hyperbox/releases, with
 #                               the same layout: latest/download/<file>, download/vX.Y.Z/<file>
 #   HYPERBOX_INSTALL_DIR        the AppImage's folder (default ~/Applications); on macOS
 #                               the folder of Hyperbox.app (default /Applications)
@@ -24,7 +24,7 @@
 # pipe or a log it writes plain lines.
 set -eu
 
-REPO="daedlock/hyperbox"
+REPO="RadiatorTwo/hyperbox"
 APP_ID="email.hyperbox.Hyperbox"
 # The first version whose AppImage has `--register`. An older one starts the whole app with it.
 REGISTER_SINCE="0.1.2"
@@ -49,7 +49,7 @@ Options:
 
 Environment:
   HYPERBOX_VERSION=X.Y.Z      the same as --version
-  HYPERBOX_RELEASE_BASE_URL   a mirror of https://github.com/daedlock/hyperbox/releases
+  HYPERBOX_RELEASE_BASE_URL   a mirror of https://github.com/RadiatorTwo/hyperbox/releases
                               (latest/download/<file>, download/vX.Y.Z/<file>)
   HYPERBOX_INSTALL_DIR        the AppImage's folder (default ~/Applications);
                               on macOS the folder of Hyperbox.app (default /Applications)

@@ -28,7 +28,7 @@ RowLayout {
     readonly property alias statusItem: statusItem
     readonly property alias notesLink: notesLink
 
-    readonly property string releasesUrl: "https://github.com/daedlock/hyperbox/releases"
+    readonly property string releasesUrl: "https://github.com/RadiatorTwo/hyperbox/releases"
 
     spacing: 32
     Layout.fillWidth: true

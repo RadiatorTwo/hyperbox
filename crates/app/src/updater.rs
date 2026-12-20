@@ -15,7 +15,7 @@ use velopack::sources::{AutoSource, GithubSource, UpdateSource};
 use velopack::{UpdateCheck, UpdateInfo, UpdateManager, VelopackApp};
 
 /// The public repo whose GitHub releases hold the packages and the `releases.linux.json` feed.
-const FEED: &str = "https://github.com/daedlock/hyperbox";
+const FEED: &str = "https://github.com/RadiatorTwo/hyperbox";
 /// Another feed (a folder or a URL), to test an update before a release.
 const FEED_OVERRIDE: &str = "HYPERBOX_UPDATE_FEED";
 

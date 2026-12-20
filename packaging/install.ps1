@@ -11,7 +11,7 @@
 #   $env:HYPERBOX_VERSION = 'X.Y.Z'    install this release, not the latest
 #   $env:HYPERBOX_UNINSTALL = '1'      remove Hyperbox; the mail, settings and secrets stay
 #   $env:HYPERBOX_FORCE = '1'          install also when the same or a newer version is installed
-#   $env:HYPERBOX_RELEASE_BASE_URL     a mirror of https://github.com/daedlock/hyperbox/releases,
+#   $env:HYPERBOX_RELEASE_BASE_URL     a mirror of https://github.com/RadiatorTwo/hyperbox/releases,
 #                                      with the same layout: latest/download/<file>,
 #                                      download/vX.Y.Z/<file>
 #   $env:NO_COLOR = '1'                no colors and no animation
@@ -27,7 +27,7 @@ param(
     [switch]$Force = ($env:HYPERBOX_FORCE -eq '1')
 )
 
-$Repo = 'daedlock/hyperbox'
+$Repo = 'RadiatorTwo/hyperbox'
 # Setup.exe's install: its folder and its entry in Settings > Apps (Velopack, packaging/windows).
 $InstallDir = Join-Path $env:LOCALAPPDATA 'Hyperbox'
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Hyperbox'
