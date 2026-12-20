@@ -1,7 +1,7 @@
 //! `SignatureView`: one stored signature drawn as the app shows it outside the signature window
 //! (docs/adr/0025): the card on the account page and the block in the composer. It gives the
 //! preview page for the light or the dark paper (the link icons as `data:` URLs, drawn on a worker
-//! thread), fetches the logo from the image host when the page asks for it, and looks in the sent
+//! thread), fetches an `https:` image when the page asks for it, and looks in the sent
 //! mail for a signature to start from ("No signature yet").
 
 #[cxx_qt::bridge]
@@ -36,7 +36,7 @@ pub mod qobject {
         #[cxx_name = "setDark"]
         fn set_dark(self: Pin<&mut SignatureView>, dark: bool);
         /// The bytes of an image the page asks for (`MailDocument.imageRequested`): only an
-        /// image on Hyperbox's image host is fetched.
+        /// `https:` image is fetched.
         #[qinvokable]
         #[cxx_name = "fetchImage"]
         fn fetch_image(self: Pin<&mut SignatureView>, url: &QUrl);
@@ -51,6 +51,7 @@ pub mod qobject {
     impl cxx_qt::Threading for SignatureView {}
 }
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -108,7 +109,7 @@ pub(crate) fn preview_page(stored: &str, dark: bool, cache: &mut IconCache) -> S
     else {
         return String::new();
     };
-    let shown = preview::render_all(&sig, cache, &[]);
+    let shown = preview::render_all(&sig, cache, &HashMap::new());
     let (page, ink) = if dark {
         (shown.dark, "#ececf1")
     } else {
@@ -168,14 +169,13 @@ impl qobject::SignatureView {
 
     fn fetch_image(self: Pin<&mut Self>, url: &QUrl) {
         let target = url.to_string();
-        if !hyperbox_signature::is_hosted_image(&target) {
+        if hyperbox_signature::remote_image(&target).is_none() {
             return;
         }
         let url = url.clone();
         let qt = self.qt_thread();
         crate::thread_reader::image_runtime().spawn(async move {
-            // An image saved a moment ago can still be on its way to the host: try again a few
-            // times before the card leaves a gap.
+            // A server can fail for a moment: try again a few times before the card leaves a gap.
             for wait in [0, 2, 5, 10] {
                 tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
                 if let Some(bytes) = crate::thread_reader::remote_image(&target).await {
@@ -185,7 +185,7 @@ impl qobject::SignatureView {
                     return;
                 }
             }
-            log::info!("signature: an image of the signature did not load from the image host");
+            log::info!("signature: an image of the signature did not load");
         });
     }
 
@@ -244,7 +244,7 @@ mod tests {
                 page.contains("data:image/png;base64,"),
                 "the icons are data"
             );
-            assert!(!page.contains(hyperbox_signature::IMAGE_HOST), "{page}");
+            assert!(!page.contains("src=\"https:"), "{page}");
         }
         assert!(light.contains("color:#1f1f23") && dark.contains("color:#ececf1"));
         assert_ne!(light, dark);

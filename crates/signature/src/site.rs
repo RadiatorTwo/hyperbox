@@ -9,15 +9,15 @@ use std::time::Duration;
 use reqwest::{Client, Url, redirect};
 use resvg::{tiny_skia, usvg};
 
+use crate::embed::MAX_IMAGE_BYTES;
 use crate::html::{self, Element};
-use crate::upload::MAX_IMAGE_BYTES;
 
 /// What the website gave.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Site {
     /// The company's name as the site writes it.
     pub company: Option<String>,
-    /// The logo: PNG, JPEG or GIF bytes the image host takes, at least [`MIN_LOGO_PX`] a side.
+    /// The logo: PNG, JPEG or GIF bytes a signature takes, at least [`MIN_LOGO_PX`] a side.
     pub logo: Option<Vec<u8>>,
 }
 
@@ -414,7 +414,7 @@ fn from_title(title: &str, domain: &str) -> Option<String> {
         })
 }
 
-/// Icon bytes the image host takes, large enough for a signature: PNG, JPEG or GIF as they are,
+/// Icon bytes a signature takes, large enough for a signature: PNG, JPEG or GIF as they are,
 /// an SVG drawn at [`SVG_PX`].
 fn usable(bytes: Vec<u8>) -> Option<Vec<u8>> {
     if let Some((w, h)) = raster_size(&bytes) {
@@ -427,8 +427,8 @@ fn usable(bytes: Vec<u8>) -> Option<Vec<u8>> {
 
 /// An SVG drawn as PNG bytes, its longer side `side` px. Nothing outside the SVG is read: no
 /// file, no address, no other image (an `<image>` that names one draws nothing). Text is not
-/// drawn (no fonts are loaded). `None` for anything that is not a drawable SVG, or a PNG the
-/// image host refuses.
+/// drawn (no fonts are loaded). `None` for anything that is not a drawable SVG, or a PNG a
+/// signature does not take.
 pub(crate) fn draw_svg(text: &str, side: u32) -> Option<Vec<u8>> {
     if !text.contains("<svg") {
         return None;

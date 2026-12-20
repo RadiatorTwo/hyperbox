@@ -4,8 +4,8 @@ import Hyperbox.Ui
 import Hyperbox.Render
 
 // A stored signature drawn as mail shows it (docs/adr/0025), on the light or the dark paper: the
-// account page's card and the composer's block. Only the logo comes from the network, from
-// Hyperbox's image host; the link icons are in the page. Its height follows the page.
+// account page's card and the composer's block. Its own images are in the
+// page; only an `https:` image comes from the network. Its height follows the page.
 //     SignaturePreview { stored: JSON.stringify(signature.stored); dark: Theme.surface.hslLightness < 0.5 }
 Item {
     id: root

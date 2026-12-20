@@ -7,8 +7,8 @@
 //!   form.
 //! - [`sanitize`]: the allow-list every stored and sent signature goes through.
 //! - [`darken`]: the dark-mail preview.
-//! - [`kind_of`] and [`icon_png`]: link kinds and their icons as PNG bytes; [`ImageHost`]
-//!   uploads them and the logo to the image host.
+//! - [`kind_of`] and [`icon_png`]: link kinds and their icons as PNG bytes.
+//! - [`embed`]: the images a signature holds itself, and the parts they become in a mail.
 //! - [`sent::find`]: the signature a person already uses, found in their sent mail.
 //! - [`site::look`]: the company name and logo of a work address's website.
 //! - [`ai`]: the "suggest" and "change" tasks for `hyperbox-ai`, and the check of an answer.
@@ -19,6 +19,7 @@ mod brands;
 pub mod color;
 mod css;
 mod dark;
+pub mod embed;
 mod html;
 mod icons;
 mod links;
@@ -28,20 +29,19 @@ mod sanitize;
 pub mod sent;
 pub mod site;
 mod text;
-mod upload;
 
 pub use bind::bind;
 pub use color::{Preset, Rgb, Tones};
 pub use dark::darken;
+pub use html::escape;
 pub use icons::{ICON_PX, icon_png, icon_svg};
 pub use links::{LinkKind, default_words, href, kind_of};
 pub use model::{
     Accent, Builtin, Design, Fields, Link, LinkStyle, Logo, LogoSize, Signature, StoredError,
-    VERSION,
+    VERSION, stored_mail,
 };
 pub use render::{Icons, Paper, render};
 pub use sanitize::{
-    Clean, IMAGE_HOST, MARKS, MAX_BYTES, Policy, SanitizeError, is_hosted_image, sanitize,
+    Clean, MARKS, MAX_BYTES, Policy, SanitizeError, is_hosted_image, remote_image, sanitize,
 };
 pub use text::text_part;
-pub use upload::{HOST, Hosted, HttpImageHost, ImageHost, MAX_IMAGE_BYTES};

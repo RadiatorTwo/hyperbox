@@ -25,7 +25,6 @@ Rectangle {
     // While AI writes: the signature dims (`busy`), or the skeleton stands in for a first one.
     property bool busy: false
     property bool skeleton: false
-    property bool logoFailed: false
     // Clicks and keys pick parts (off while AI works).
     property bool interactive: true
     // For tests: the part with keyboard focus, the marks on show and the shown layer.
@@ -46,7 +45,6 @@ Rectangle {
     }
     readonly property color paper: pal.surface
     readonly property color sel: dark ? Oklch.color(0.74, 0.17, 280) : Oklch.color(0.48, 0.2058, 280)
-    readonly property color err: dark ? Oklch.color(0.72, 0.16, 25) : Oklch.color(0.50, 0.19, 27)
     readonly property int padTop: phone ? 26 : 34
     readonly property int padX: phone ? 22 : 38
     readonly property int padBottom: phone ? 30 : 38
@@ -364,31 +362,13 @@ Rectangle {
                     border.width: 1
                     border.color: Qt.alpha(root.sel, 0.5)
                 }
-                // A logo that did not upload: the picture at 40% (paper over it) and the error ring.
+                // Hover 1 px, selected 1.5 px with a 5% fill, keyboard focus 2 px.
                 Rectangle {
-                    x: mark.padX; y: mark.padY
-                    width: mark.box.width; height: mark.box.height
-                    visible: mark.image && root.logoFailed
-                    radius: 10
-                    color: Qt.alpha(root.paper, 0.6)
-                }
-                Rectangle {
-                    anchors.fill: parent
-                    anchors.margins: -2
-                    visible: mark.image && root.logoFailed
-                    radius: 12
-                    color: "transparent"
-                    border.width: 2
-                    border.color: root.err
-                }
-                // Hover 1 px, selected 1.5 px with a 5% fill, keyboard focus 2 px. On a failed logo
-                // the ring sits 3 px outside the error ring.
-                Rectangle {
-                    readonly property real out: mark.image && root.logoFailed ? 7 : mark.isFocused ? 1 : 0
+                    readonly property real out: mark.isFocused ? 1 : 0
                     anchors.fill: parent
                     anchors.margins: -out
                     radius: (mark.image ? 10 : 4) + out
-                    color: mark.isSelected && !(mark.image && root.logoFailed) ? Qt.alpha(root.sel, 0.05) : "transparent"
+                    color: mark.isSelected ? Qt.alpha(root.sel, 0.05) : "transparent"
                     border.width: mark.isFocused ? 2 : mark.isSelected ? 1.5 : mark.isHovered ? 1 : 0
                     border.color: root.sel
                     visible: border.width > 0

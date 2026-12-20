@@ -73,7 +73,7 @@ How a Signature looks: one of Hyperbox's three designs (plain, logo beside, logo
 _Avoid_: Template, layout, theme
 
 **Image host**:
-Hyperbox's public store for the images of a Signature (the logo and the link icons) at `r2.hyperbox.email`, so every mail program can show them; an image's address is the hash of its bytes.
+The old public store for the images of a Signature at `r2.hyperbox.email`; an image's address is the hash of its bytes. Hyperbox uploads nothing to it now: the images are in the Signature and go with each mail (docs/adr/0025). Mail sent before still shows images from it.
 _Avoid_: CDN, upload server, image proxy
 
 **Snippet**:

@@ -1,9 +1,8 @@
-//! Link icons as PNG bytes, for the image host.
+//! Link icons as PNG bytes, which the signature holds and the mail carries.
 //!
 //! Gmail and Outlook drop SVG images, so a sent signature links PNGs. Each icon is drawn at
 //! twice its size (32 px for a 16 px icon) in the accent's icon tone, on the CPU with resvg.
-//! The bytes depend only on the glyph and the tone, so the same icon always gets the same
-//! content-addressed URL and is uploaded once.
+//! The bytes depend only on the glyph and the tone, so the same icon is always the same image.
 
 use resvg::{tiny_skia, usvg};
 

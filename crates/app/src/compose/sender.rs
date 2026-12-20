@@ -7,7 +7,8 @@ use hyperbox_core::contract::model::{Account, Address, Identity, MessageMeta};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use hyperbox_signature::{Policy, Signature, sanitize};
+use hyperbox_signature::embed::{self, Images, Part};
+use hyperbox_signature::{Policy, Signature, sanitize, stored_mail};
 
 use super::rich::Rich;
 use super::valid_address;
@@ -133,21 +134,27 @@ pub fn signature(account: &Account, email: &str) -> Option<Signature> {
     Signature::from_stored(stored_signature(account, email)?).ok()
 }
 
-/// The key of a designed signature's mail HTML, next to its stored form.
-pub const MAIL_HTML: &str = "mail";
-
 /// What a signature puts in a mail: the HTML part's block and the text part's lines (without
-/// the "-- " line).
+/// the "-- " line). The images the signature holds itself are in `images`, and `html` names them
+/// by their references (`hyperbox_signature::embed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sending {
     pub html: String,
     pub text: String,
+    pub images: Images,
+}
+
+impl Sending {
+    /// The HTML as the mail has it, with `cid:` addresses, and the image parts they name.
+    pub fn mail(&self) -> (String, Vec<Part>) {
+        embed::mail_parts(&self.html, &self.images)
+    }
 }
 
 /// What the stored signature `stored` (either form) sends. A signature of the first form sends
 /// exactly what it sent before: the editor's HTML as mail HTML and its text. A designed one sends
 /// its mail HTML (`mail`, or made again from the model when it has none) through the sanitizer,
-/// and the text part from its fields. None when it holds no text.
+/// and the text part from its fields. None when it shows nothing.
 pub fn sending(stored: &Value) -> Option<Sending> {
     let sending = if stored.get("v").is_none() {
         let first = serde_json::from_value::<EditorSignature>(stored.clone()).ok()?;
@@ -155,31 +162,35 @@ pub fn sending(stored: &Value) -> Option<Sending> {
         Sending {
             html: rich.mail_html(),
             text: rich.text().trim().to_owned(),
+            images: Images::new(),
         }
     } else {
-        let mail = stored.get(MAIL_HTML).and_then(Value::as_str);
+        let mail = stored_mail(stored);
         let (html, text) = match Signature::from_stored(stored) {
             Ok(sig) => {
                 let html = match mail {
-                    Some(mail) => mail.to_owned(),
+                    Some(mail) => mail,
                     None => crate::signature_editor::mail_html(&sig)?,
                 };
                 (html, hyperbox_signature::text_part(&sig))
             }
             // A newer Hyperbox wrote it: its mail HTML still goes out as it is.
             Err(_) => {
-                let html = mail?.to_owned();
+                let html = mail?;
                 let text = Rich::parse(&html).text();
                 (html, text)
             }
         };
         let clean = sanitize(&html, &Policy::default()).ok()?.html;
+        let mut images = Images::new();
         Sending {
-            html: clean,
+            html: embed::pack(&clean, &mut images),
             text: text.trim().to_owned(),
+            images,
         }
     };
-    Some(sending).filter(|s| !s.text.is_empty())
+    // The person's own HTML can be one picture.
+    Some(sending).filter(|s| !s.text.is_empty() || s.html.contains("<img"))
 }
 
 fn signature_list(account: &mut Account) -> &mut serde_json::Map<String, Value> {
@@ -558,12 +569,14 @@ mod tests {
     #[test]
     fn a_designed_signature_sends_its_mail_html_through_the_sanitizer() {
         let mut stored = designed();
-        stored[MAIL_HTML] = json!(
+        stored["mail"] = json!(
             "<div data-hb=\"name\">Lina Haddad</div><script>alert(1)</script>\
-             <img src=\"https://evil.example.com/x.png\"><a href=\"javascript:x()\">x</a>"
+             <img src=\"http://evil.example.com/x.png\"><img src=\"https://example.com/logo.png\">\
+             <a href=\"javascript:x()\">x</a>"
         );
         let sends = sending(&stored).unwrap();
         assert!(sends.html.contains("Lina Haddad"));
+        assert!(sends.html.contains("https://example.com/logo.png"));
         for bad in ["script", "evil.example.com", "javascript"] {
             assert!(!sends.html.contains(bad), "{bad}: {}", sends.html);
         }
@@ -571,16 +584,45 @@ mod tests {
             sends.text,
             "Lina Haddad\nAcme\nGitHub: https://github.com/lina"
         );
-        // With no mail HTML, it is made again from the model, its icons on the image host.
+        // With no mail HTML, it is made again from the model, with its icons in it.
         let sends = sending(&designed()).unwrap();
         assert!(sends.html.contains("Lina Haddad"), "{}", sends.html);
-        assert!(sends.html.contains(hyperbox_signature::IMAGE_HOST));
+        let (html, parts) = sends.mail();
+        assert_eq!(parts.len(), 1, "the GitHub icon");
+        assert!(
+            html.contains(&format!("src=\"cid:{}\"", parts[0].content_id)),
+            "{html}"
+        );
         // A newer form still sends its mail HTML.
         let newer =
             json!({ "v": 9, "design": "hologram", "mail": "<p>Lina</p><script>x</script>" });
         let sends = sending(&newer).unwrap();
         assert_eq!(sends.html, "<p>Lina</p>");
         assert_eq!(sends.text, "Lina");
+    }
+
+    #[test]
+    fn a_signature_of_the_image_host_still_sends_its_images() {
+        let old = format!("https://r2.hyperbox.email/i/{}.png", "a".repeat(64));
+        let mut stored = designed();
+        stored["fields"]["logo"] = json!({ "url": old, "width": 256, "height": 256 });
+        stored["design"] = json!("side");
+        for mail in [None, Some(format!("<img src=\"{old}\"><div>Lina</div>"))] {
+            if let Some(mail) = mail {
+                stored["mail"] = json!(mail);
+            }
+            let sends = sending(&stored).unwrap();
+            assert!(sends.html.contains(&old), "{}", sends.html);
+        }
+        assert!(sending(&stored).unwrap().images.is_empty());
+    }
+
+    #[test]
+    fn own_html_of_one_picture_is_a_signature() {
+        let picture = |src: &str| json!({ "v": 2, "design": "custom", "html": format!("<img src=\"{src}\">") });
+        let sends = sending(&picture("https://example.com/card.png")).unwrap();
+        assert_eq!(sends.text, "");
+        assert!(sending(&picture("http://example.com/card.png")).is_none());
     }
 
     #[test]

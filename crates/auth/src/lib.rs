@@ -84,7 +84,7 @@ pub use oauth::{Grant, OAuth, SignIn, SignInFailure, revoke_token};
 pub use registration::forget as forget_registration;
 #[cfg(target_os = "linux")]
 pub use secret_service::SecretService;
-pub use secrets::{BOOKING_ACCOUNT, INSTALL_SECRETS, MemorySecrets, SecretKind, Secrets};
+pub use secrets::{BOOKING_ACCOUNT, MemorySecrets, SecretKind, Secrets};
 
 /// The system's keyring: the Secret Service on Linux, the Keychain on macOS, the Credential
 /// Manager on Windows. Each connects with `connect()` and checks with `ready()`.

@@ -1427,6 +1427,54 @@ async fn a_snapshot_never_lacks_both_the_row_and_its_outcome() {
     assert_eq!(ends(&outcomes), expected[expected.len() - 64..]);
 }
 
+/// The composer gives the images of the signature with the mail; the editor has the files. Both
+/// are in the mail that leaves.
+#[tokio::test(start_paused = true)]
+async fn a_signature_image_leaves_beside_the_files_of_the_editor() {
+    let t = online(gmail_account()).await;
+    let logo = DraftAttachment {
+        name: "signature-1.png".into(),
+        mime_type: "image/png".into(),
+        content_id: Some("logo@example.com".into()),
+        data: b"the logo".to_vec(),
+    };
+    let signed = Draft {
+        html: Some("<p>Hi</p><img src=\"cid:logo@example.com\">".into()),
+        attachments: vec![logo],
+        ..draft()
+    };
+    let mut saved = editor(t.account);
+    saved.content = signed.clone();
+    let files = draft().attachments.into_iter().map(|f| (0, f)).collect();
+    t.engine
+        .save_editor_files(saved, None, vec![0], files)
+        .await
+        .unwrap();
+    t.engine
+        .send_editor(
+            KEY.into(),
+            t.account,
+            signed,
+            None,
+            None,
+            Watch::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    run_for(11).await;
+    let raw = t.fake.script().sent[0].0.clone();
+    let parts = hyperbox_mime::content_parts(&raw);
+    assert!(
+        parts
+            .iter()
+            .any(|p| p.id.as_deref() == Some("logo@example.com") && p.data == b"the logo"),
+        "the logo leaves"
+    );
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("pass.pdf"), "and the file: {text}");
+}
+
 /// A row names its Message as the server will get it, the Message it answers, and when it
 /// leaves: a time, which the clock alone does not move, for the undo window of its own send.
 #[tokio::test(start_paused = true)]

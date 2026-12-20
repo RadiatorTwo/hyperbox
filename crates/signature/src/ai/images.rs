@@ -2,8 +2,8 @@
 //! `images` list (an SVG the AI drew, a file it saved in its run folder, a website whose logo it
 //! wants, or a public `https:` address), and the HTML refers to it
 //! as `src="hb-image:<id>"`. Hyperbox draws or fetches each one, checks it as it checks a logo,
-//! and gives it its image host address (the SHA-256 of its bytes): the mail never loads an image
-//! from anywhere else. An image that cannot be made goes from the HTML.
+//! and puts it in the signature itself (`crate::embed`): the mail never loads an image of a
+//! design from anywhere else. An image that cannot be made goes from the HTML.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,12 +11,10 @@ use std::time::Duration;
 
 use reqwest::Url;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
+use crate::embed::{Image, ImageError, MAX_IMAGE_BYTES};
 use crate::html::{self, Node};
-use crate::sanitize::IMAGE_HOST;
 use crate::site::{client, draw_svg, fetch, raster_size};
-use crate::upload::MAX_IMAGE_BYTES;
 
 /// The most images an answer may add.
 pub const MAX_IMAGES: usize = 12;
@@ -26,12 +24,10 @@ const DRAWN_PX: u32 = 256;
 const LIMIT: Duration = Duration::from_secs(30);
 const PREFIX: &str = "hb-image:";
 
-/// One image made for the design: its host address, its bytes and their type.
+/// One image made for the design: its `data:` URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Made {
     pub url: String,
-    pub bytes: Vec<u8>,
-    pub mime: &'static str,
 }
 
 /// What the image step did: the images made, and one line per image for the AI log ("“Yahoo”:
@@ -52,7 +48,7 @@ struct Ask {
     url: Option<String>,
 }
 
-/// Makes the answer's images and writes their host addresses into its HTML; an image that
+/// Makes the answer's images and writes them into its HTML; an image that
 /// cannot be made goes from the HTML. `workspace` is the run's folder, where a `file` image is.
 pub async fn resolve(answer: &mut Value, workspace: Option<&Path>) -> Report {
     let asks: Vec<Ask> = answer
@@ -125,12 +121,23 @@ async fn make_all(
             ("".into(), Err("it named no source".into()))
         };
         match bytes.and_then(|b| {
-            hosted(b)
-                .ok_or_else(|| "it is not a PNG, JPEG or GIF of at most 1 MB and 2048 px".into())
+            Image::read(b).map_err(|e: ImageError| {
+                match e {
+                    ImageError::TooLarge => "it is larger than 1 MB",
+                    ImageError::TooWide => "it is larger than 2048 px",
+                    ImageError::Format | ImageError::Broken => "it is not a PNG, JPEG or GIF",
+                }
+                .to_owned()
+            })
         }) {
             Ok(image) => {
                 notes.push(format!("Image “{name}”: {from}."));
-                made.insert(ask.id, image);
+                made.insert(
+                    ask.id,
+                    Made {
+                        url: image.data_url(),
+                    },
+                );
             }
             Err(why) => notes.push(format!("Image “{name}” ({from}): not used, {why}.")),
         }
@@ -199,31 +206,7 @@ fn raster_or_drawn(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         .ok_or_else(|| "it is no image (PNG, JPEG, GIF or SVG)".into())
 }
 
-/// The image with its host address, when the host takes it (PNG, JPEG or GIF, 2048 px a side).
-fn hosted(bytes: Vec<u8>) -> Option<Made> {
-    let (w, h) = raster_size(&bytes)?;
-    if w == 0 || h == 0 || w.max(h) > 2048 || bytes.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let (ext, mime) = if bytes.starts_with(b"\x89PNG") {
-        ("png", "image/png")
-    } else if bytes.starts_with(b"GIF8") {
-        ("gif", "image/gif")
-    } else {
-        ("jpg", "image/jpeg")
-    };
-    let hex: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Some(Made {
-        url: format!("{IMAGE_HOST}{hex}.{ext}"),
-        bytes,
-        mime,
-    })
-}
-
-/// The HTML with each `hb-image:` image at its host address, and without the ones not made.
+/// The HTML with each `hb-image:` image in it, and without the ones not made.
 fn place(input: &str, made: &BTreeMap<String, Made>) -> String {
     fn walk(nodes: &mut Vec<Node>, made: &BTreeMap<String, Made>) {
         nodes.retain_mut(|node| {
@@ -257,7 +240,7 @@ mod tests {
     const DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5" fill="#0f766e"/></svg>"##;
 
     #[tokio::test]
-    async fn a_drawing_goes_to_the_host_and_a_failed_image_goes() {
+    async fn a_drawing_goes_into_the_design_and_a_failed_image_goes() {
         let mut answer = json!({
             "html": "<div data-hb=\"name\">Lina</div><img src=\"hb-image:mark\" height=\"24\"><img src=\"hb-image:missing\"><img src=\"hb-image:bad\">",
             "images": [
@@ -269,8 +252,8 @@ mod tests {
         let made = resolve(&mut answer, None).await.made;
         assert_eq!(made.len(), 1);
         let image = &made[0];
-        assert!(crate::is_hosted_image(&image.url), "{}", image.url);
-        assert_eq!(raster_size(&image.bytes), Some((DRAWN_PX, DRAWN_PX)));
+        let drawn = Image::from_data_url(&image.url).unwrap();
+        assert_eq!((drawn.width, drawn.height), (DRAWN_PX, DRAWN_PX));
         let html = answer["html"].as_str().unwrap();
         assert!(html.contains(&format!("src=\"{}\"", image.url)), "{html}");
         assert!(!html.contains("hb-image:"), "unmade images go: {html}");
@@ -306,6 +289,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("mark.svg"), DOT).unwrap();
         std::fs::write(folder.join("big.png"), vec![0u8; MAX_IMAGE_BYTES + 1]).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/hostname", folder.join("link.png")).unwrap();
         let ask = |id: &str, file: &str| json!({"id": id, "alt": id, "svg": null, "url": null, "site": null, "file": file});
         let mut answer = json!({
@@ -322,6 +306,7 @@ mod tests {
             "{notes}"
         );
         assert!(notes.contains("plain name"), "{notes}");
+        #[cfg(unix)]
         assert!(notes.contains("not a plain file"), "{notes}");
         assert!(notes.contains("larger than 1 MB"), "{notes}");
         assert!(notes.contains("not there"), "{notes}");

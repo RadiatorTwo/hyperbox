@@ -1679,7 +1679,6 @@ dependencies = [
  "dotenvy",
  "encoding_rs",
  "env_filter",
- "getrandom 0.3.4",
  "hyperbox-ai",
  "hyperbox-analytics",
  "hyperbox-auth",
@@ -2125,9 +2124,9 @@ dependencies = [
 name = "hyperbox-signature"
 version = "0.0.0-dev"
 dependencies = [
+ "base64 0.22.1",
  "hyperbox-ai",
  "hyperbox-core",
- "hyperbox-net",
  "reqwest",
  "resvg",
  "serde",

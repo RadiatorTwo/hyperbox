@@ -736,12 +736,6 @@ Rectangle {
                             fillMode: Image.PreserveAspectFit
                         }
                         Icon { anchors.centerIn: parent; visible: root.editor.logoImage === ""; name: "image"; size: 18; color: Theme.fgMuted }
-                        Rectangle {
-                            anchors.fill: parent
-                            visible: root.editor.logoState === "up"
-                            color: Qt.alpha(Theme.surface, 0.7)
-                            Spinner { anchors.centerIn: parent; size: 16; decorative: true }
-                        }
                     }
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -750,8 +744,7 @@ Rectangle {
                             Layout.fillWidth: true
                             style: Theme.text.label
                             elide: Text.ElideMiddle
-                            text: !root.model.logo ? qsTr("No logo")
-                                : root.editor.logoState === "up" ? qsTr("Uploading %1…").arg(root.editor.logoName) : (root.editor.logoName || qsTr("Logo"))
+                            text: root.model.logo ? root.editor.logoName : qsTr("No logo")
                         }
                         Label {
                             Layout.fillWidth: true
@@ -785,9 +778,9 @@ Rectangle {
                     Button {
                         objectName: "signatureLogoPrimary"
                         size: "sm"
-                        icon.name: root.editor.logoState === "failed" ? "refresh" : "image"
-                        text: root.editor.logoState === "failed" ? qsTr("Try again") : root.model.logo ? qsTr("Replace") : qsTr("Upload a logo")
-                        onClicked: root.editor.logoState === "failed" ? root.editor.retryLogo() : fileDialog.open()
+                        icon.name: "image"
+                        text: root.model.logo ? qsTr("Replace") : qsTr("Choose a logo")
+                        onClicked: fileDialog.open()
                     }
                     Button {
                         objectName: "signatureLogoRemove"
@@ -818,7 +811,7 @@ Rectangle {
                     style: Theme.text.caption
                     color: Theme.fgMuted
                     wrapMode: Text.WordWrap
-                    text: qsTr("Hyperbox keeps the logo at r2.hyperbox.email, so every mail program can show it. Anyone with the link can see it.")
+                    text: qsTr("The logo stays in your signature and goes with each mail. Hyperbox does not upload it.")
                 }
             }
         }

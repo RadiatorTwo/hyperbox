@@ -3,16 +3,39 @@
 //! An Account keeps one signature per address in `settings["signatures"]`, by lowercase
 //! address. The first form was `{ html, forNew, forReplies, aboveQuote }` (the composer's
 //! editor HTML). This form adds `"v": 2`, the design, the fields, the accent and the link
-//! style.
+//! style. The images it holds itself are in `images`, by the references its HTML and its logo
+//! use (`crate::embed`), so each one is stored once.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::color::{self, Preset, Rgb, Tones};
+use crate::embed::{self, Images};
 use crate::sent;
 
 /// The stored form's version.
 pub const VERSION: u64 = 2;
+const IMAGES: &str = "images";
+const MAIL: &str = "mail";
+
+/// The images of a stored signature, of any version.
+fn stored_images(value: &Value) -> Images {
+    value
+        .get(IMAGES)
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(id, url)| Some((id.clone(), url.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The mail HTML kept with a stored signature (of any version), with its images in it.
+pub fn stored_mail(value: &Value) -> Option<String> {
+    let mail = value.get(MAIL)?.as_str()?;
+    Some(embed::unpack(mail, &stored_images(value)))
+}
 
 /// One address's signature.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,7 +152,8 @@ pub struct Link {
     pub label: Option<String>,
 }
 
-/// A logo on the image host: its address, its pixel size and the size it shows at.
+/// A logo: its address (a `data:` URL for one the signature holds, else `https:`), its pixel
+/// size and the size it shows at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Logo {
     pub url: String,
@@ -298,7 +322,14 @@ impl Signature {
                 })
             }
             Some(v) if v.as_u64() == Some(VERSION) => {
-                serde_json::from_value(value.clone()).map_err(|_| StoredError::Invalid)
+                let mut sig: Signature =
+                    serde_json::from_value(value.clone()).map_err(|_| StoredError::Invalid)?;
+                let images = stored_images(value);
+                sig.html = embed::unpack(&sig.html, &images);
+                if let Some(logo) = sig.fields.logo.as_mut() {
+                    logo.url = embed::unpack(&logo.url, &images);
+                }
+                Ok(sig)
             }
             Some(v) if v.as_u64().is_some_and(|v| v > VERSION) => Err(StoredError::Newer),
             Some(_) => Err(StoredError::Invalid),
@@ -307,9 +338,32 @@ impl Signature {
 
     /// The stored form.
     pub fn to_stored(&self) -> Value {
-        let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
+        self.stored(None)
+    }
+
+    /// The stored form with the mail HTML made from it ([`stored_mail`]).
+    pub fn to_stored_with_mail(&self, mail: &str) -> Value {
+        self.stored(Some(mail))
+    }
+
+    fn stored(&self, mail: Option<&str>) -> Value {
+        let mut images = Images::new();
+        let mut sig = self.clone();
+        sig.html = embed::pack(&sig.html, &mut images);
+        if let Some(logo) = sig.fields.logo.as_mut() {
+            logo.url = embed::pack_url(&logo.url, &mut images);
+        }
+        let mail = mail.map(|m| embed::pack(m, &mut images));
+        let mut value = serde_json::to_value(&sig).unwrap_or(Value::Null);
         if let Some(object) = value.as_object_mut() {
             object.insert("v".into(), VERSION.into());
+            if let Some(mail) = mail {
+                object.insert(MAIL.into(), mail.into());
+            }
+            if !images.is_empty() {
+                let images = images.into_iter().map(|(id, url)| (id, url.into()));
+                object.insert(IMAGES.into(), Value::Object(images.collect()));
+            }
         }
         value
     }
@@ -371,6 +425,35 @@ mod tests {
             ..s
         };
         assert_eq!(Signature::from_stored(&preset.to_stored()).unwrap(), preset);
+    }
+
+    #[test]
+    fn embedded_images_are_stored_once_and_come_back() {
+        use crate::embed::tests::data;
+        let mut s = sample();
+        s.design = Design::Custom;
+        s.html = format!(
+            "<!-- mine --><img src='{}'>\n<img src=\"{}\">",
+            data(1),
+            data(2)
+        );
+        s.fields.logo.as_mut().unwrap().url = data(1);
+        let mail = format!("<img src=\"{}\">", data(1));
+        let stored = s.to_stored_with_mail(&mail);
+        let text = stored.to_string();
+        for n in [1, 2] {
+            let body = data(n);
+            assert_eq!(text.matches(&body).count(), 1, "image {n} once: {text}");
+        }
+        assert_eq!(Signature::from_stored(&stored).unwrap(), s);
+        assert_eq!(stored_mail(&stored).unwrap(), mail);
+        assert_eq!(stored_mail(&s.to_stored()), None);
+        // With no image of its own, a signature is stored as it always was.
+        assert!(sample().to_stored().get("images").is_none());
+        // A hand-made form with wrong images is still read.
+        let mut odd = stored.clone();
+        odd["images"] = json!({"x": 1, "y": ["z"]});
+        assert!(Signature::from_stored(&odd).is_ok());
     }
 
     #[test]

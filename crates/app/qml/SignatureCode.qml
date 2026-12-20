@@ -18,12 +18,12 @@ Rectangle {
     border.color: Theme.line
     clip: true
 
+    function escaped(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") }
     // The code as rich text: each line a paragraph with a hanging indent.
     function load(source) {
         const ch = metrics.averageCharacterWidth * 2
-        const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
         code.text = source.split("\n").map(line => "<p style=\"margin:0; margin-left:" + ch + "px; text-indent:-" + ch + "px; white-space:pre-wrap\">"
-            + (line === "" ? "&nbsp;" : esc(line)) + "</p>").join("")
+            + (line === "" ? "&nbsp;" : escaped(line)) + "</p>").join("")
     }
     function plain() { return code.getText(0, code.length).split("\u2029").join("\n").split("\u00a0").join(" ") }
 
@@ -32,6 +32,12 @@ Rectangle {
     Connections {
         target: root.editor
         function onSourceChanged() { if (!code.activeFocus) root.load(root.editor.source) }
+        // An image goes where the cursor is. `insert` reads rich text, so the code is escaped.
+        function onImageAdded(html) {
+            code.insert(code.cursorPosition, root.escaped(html))
+            apply.stop()
+            root.editor.setCustomHtml(root.plain())
+        }
     }
     Timer {
         id: apply

@@ -1,5 +1,5 @@
 //! A signature to mail HTML: the three built-in designs, and the AI and own designs with the
-//! fields bound in. Mail-safe HTML: tables, inline styles, images only from the image host.
+//! fields bound in. Mail-safe HTML: tables, inline styles, images by address.
 //!
 //! The built-in designs follow the approved prototype exactly (sizes, colours, the rule as its
 //! own cell). Every field is marked with `data-hb`, so a click on a line edits that field,

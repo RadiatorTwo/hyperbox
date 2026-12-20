@@ -7,11 +7,11 @@ import Hyperbox.Ui
 import "../../../ui/tests/support"
 
 // Captures of the signature window (Hyperbox Screens, page Signatures) on the real app in the
-// demo, with fake AI tools only (`tests/qml/fake-ai/signature*`) and no network (`uploadMode`,
+// demo, with fake AI tools only (`tests/qml/fake-ai/signature*`) and no network (`offline`,
 // `sentFixture`). Run it with a new scratch TMPDIR each time (the capture keeps its home there):
 //   TMPDIR=<scratch> hyperbox-capture file://$PWD/crates/app/tests/capture/SignatureApp.qml <dir>/editor-dark-1040x700.png
 // The view names are the artboard's (`out/r7`): editor, dirty, hover, focus, part, back-focus,
-// links, links-new, links-words, logo, logo-up, logo-failed, save-upload, save-failed,
+// links, links-new, links-words, logo, logo-refused, html-image,
 // colour-custom, colour-light, preview-flip, phone, html, custom, relayout, discard, first-auto,
 // suggesting, looking, offer, offer-busy, info, ai-focus, ai-keys, ai-typed, ai-busy,
 // ai-changed, ai-log, ai-error, ai-split, aioff, aioff-none, aioff-part.
@@ -83,7 +83,7 @@ Item {
     function openWindow() {
         const a = account()
         main.editSignature(a.id, a.tone, a.address, "Lina Haddad")
-        win.editor.uploadMode = "ok"
+        win.editor.offline = true
         win.editor.searchPath = test.fakes + (["suggesting", "offer", "offer-busy"].indexOf(test.view) >= 0 ? "signature-slow" : "signature")
         // A saved signature is made first in most views: its search never ends, so AI never starts.
         win.editor.sentFixture = test.view === "looking" || !test.fresh ? "hold"
@@ -128,12 +128,7 @@ Item {
                       { what: "and pasted", until: () => model().links.length === 6, then: () => editor.setLink(5, "instagram.com/lina.designs") }],
         "links-words": [{ what: "Words", then: () => { editor.removeLink(4); editor.removeLink(3); editor.setLinkStyle("words"); win.pick("links") } }],
         "logo": [{ what: "Logo opens", then: () => win.pick("logo") }],
-        "logo-up": [{ what: "an upload that waits", then: () => { editor.uploadMode = "hold"; editor.chooseLogo(test.otherLogo); win.pick("logo") } }],
-        "logo-failed": [{ what: "an upload that fails", then: () => { editor.uploadMode = "fail"; editor.chooseLogo(test.otherLogo); win.pick("logo") } }],
-        "save-upload": [{ what: "Save while the logo uploads", then: () => { editor.uploadMode = "hold"; editor.chooseLogo(test.otherLogo); win.pick("logo") } },
-                        { what: "uploading", until: () => editor.logoState === "up", then: () => named("signatureSave").clicked() }],
-        "save-failed": [{ what: "an upload that fails", then: () => { editor.uploadMode = "fail"; editor.chooseLogo(test.otherLogo); win.pick("logo") } },
-                        { what: "failed, then Save", until: () => editor.logoState === "failed", then: () => named("signatureSave").clicked() }],
+        "logo-refused": [{ what: "a file that is no image", then: () => { editor.chooseLogo(test.fakes + "signature/claude"); win.pick("logo") } }],
         "colour-custom": [{ what: "a custom colour", then: () => editor.setAccent("#2f8f5b") },
                           { what: "the picker", until: () => !!named("signatureAccent-custom"), then: () => named("signatureAccent-custom").clicked() }],
         "colour-light": [{ what: "a light custom colour", then: () => editor.setAccent("#f5c542") },
@@ -141,6 +136,8 @@ Item {
         "preview-flip": [{ what: "the other paper", then: () => win.darkPaper = !win.darkPaper }],
         "phone": [{ what: "Phone", then: () => win.phone = true }],
         "html": [{ what: "HTML", then: () => win.html = true }],
+        "html-image": [{ what: "HTML", then: () => win.html = true },
+                       { what: "an image from a file", until: () => !!named("signatureCode"), then: () => { named("signatureCode").cursorPosition = 0; editor.addImage(test.otherLogo) } }],
         "custom": [{ what: "own HTML", then: () => editor.setCustomHtml(editor.source.replace("border-left:2px", "border-left:3px")) }],
         "relayout": [{ what: "own HTML", then: () => editor.setCustomHtml(editor.source) },
                      { what: "Use a design again", until: () => !!named("signatureDesignAgain"), then: () => named("signatureDesignAgain").clicked() }],
@@ -182,11 +179,10 @@ Item {
         { what: "a new signature" },
     ] : [
         { what: "a signature to start from", then: () => test.seed() },
-        { what: "its logo", until: () => test.model().logo && test.editor.logoState === "", then: () => test.editor.setDesign("side") },
-        { what: "it saves", then: () => test.editor.save(false) },
+        { what: "its logo", until: () => test.model().logo, then: () => test.editor.setDesign("side") },
+        { what: "it saves", then: () => test.editor.save() },
         { what: "saved", until: () => !test.editor.saving && !test.editor.dirty, then: () => test.openWindow() },
         { what: "open again", until: () => !test.editor.isNew && test.settled(), then: () => {
-            test.editor.uploadMode = "ok"
             if (test.suggested) test.editor.suggest()
         } },
         { what: "AI's design", until: () => !test.suggested || (test.editor.aiLabel === "suggested" && test.settled()), then: () => { if (test.suggested) test.editor.searchPath = test.fakes + "signature" } },

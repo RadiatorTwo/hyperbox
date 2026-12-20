@@ -4,6 +4,7 @@
 
 use hyperbox_core::contract::model::Account;
 use hyperbox_mcp::host::SignatureInput;
+use hyperbox_signature::embed::{self, Images};
 use hyperbox_signature::{
     Accent, Builtin, Design, Link, Policy, Signature, StoredError, href, sanitize, text_part,
 };
@@ -18,7 +19,8 @@ const MAX_FIELD: usize = 200;
 /// The most links a signature takes from an agent.
 const MAX_LINKS: usize = 12;
 
-/// One address's signature as `get_signatures` gives it, or null.
+/// One address's signature as `get_signatures` gives it, or null. An image the signature holds
+/// itself shows as its short reference (`hb-embedded:…`): an agent does not need the picture.
 pub(crate) fn read(account: &Account, address: &str) -> Value {
     let Some(stored) = sender::stored_signature(account, address) else {
         return Value::Null;
@@ -46,7 +48,10 @@ pub(crate) fn read(account: &Account, address: &str) -> Value {
             "fields": {
                 "name": f.name, "title": f.title, "company": f.company, "phone": f.phone,
                 "links": links,
-                "logo": f.logo.as_ref().map(|l| json!({"url": l.url, "size": l.size})),
+                "logo": f.logo.as_ref().map(|l| json!({
+                    "url": embed::pack_url(&l.url, &mut Images::new()),
+                    "size": l.size,
+                })),
             },
             "accent": String::from(sig.accent),
             "link_style": sig.link_style,
@@ -79,7 +84,8 @@ pub(crate) fn apply(
     // Own HTML or text: the person's own design (Custom), through the sanitizer.
     let own = match (&input.text, &input.html) {
         (Some(text), _) => Some(Rich::from_text(text).editor_html()),
-        (None, Some(html)) => Some(html.clone()),
+        // A reference that `get_signatures` gave is the image of this signature again.
+        (None, Some(html)) => Some(embed::unpack(html, &own_images(before))),
         (None, None) => None,
     };
     if let Some(own) = own {
@@ -133,6 +139,14 @@ pub(crate) fn apply(
         return Err("The signature has no text. Give fields, text or html.".into());
     }
     Ok(Some(sig))
+}
+
+/// The images the stored signature holds itself.
+fn own_images(stored: Option<&Value>) -> Images {
+    stored
+        .and_then(sender::sending)
+        .map(|sends| sends.images)
+        .unwrap_or_default()
 }
 
 fn set_fields(sig: &mut Signature, fields: &Value) -> Result<(), String> {
@@ -247,7 +261,7 @@ mod tests {
             Some(&designed()),
             &SignatureInput {
                 html: Some(
-                    "<b>Lina</b><script>x()</script><img src=\"https://evil.example.com/p.gif\">"
+                    "<b>Lina</b><script>x()</script><img src=\"http://evil.example.com/p.gif\">"
                         .into(),
                 ),
                 ..input()
@@ -271,6 +285,28 @@ mod tests {
         )
         .unwrap();
         assert!(removed.is_none());
+    }
+
+    #[test]
+    fn an_embedded_image_is_a_reference_for_the_agent_and_comes_back() {
+        use hyperbox_signature::{LinkKind, Rgb, icon_png};
+        let png = icon_png(LinkKind::Website, Rgb::new(1, 2, 3)).unwrap();
+        let image = embed::data_url(&png, "image/png");
+        let html = format!("<p>Lina</p><img src=\"{image}\">");
+        let sig = Signature::from_stored(&json!({"v": 2, "design": "custom", "html": html}));
+        let stored = crate::signature_editor::stored_with_mail(&sig.unwrap()).unwrap();
+        let mut account = hyperbox_demo::demo_accounts().remove(0);
+        let address = account.address.clone();
+        sender::set_stored_signature(&mut account, &address, stored.clone()).unwrap();
+        let given = read(&account, &address);
+        let given = given["html"].as_str().unwrap();
+        assert!(given.contains("hb-embedded:") && !given.contains("base64"));
+        let change = SignatureInput {
+            html: Some(given.replace("Lina", "Lina Haddad")),
+            ..input()
+        };
+        let sig = apply(Some(&stored), &change, "", &address).unwrap();
+        assert_eq!(sig.unwrap().html, html.replace("Lina", "Lina Haddad"));
     }
 
     #[test]

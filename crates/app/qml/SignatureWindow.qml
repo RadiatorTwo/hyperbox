@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Templates as T
+import QtQuick.Dialogs
 import QtCore
 import Hyperbox
 import Hyperbox.Ui
@@ -29,7 +30,7 @@ T.Popup {
     readonly property alias aiRow: aiRow
     readonly property alias discardDialog: discardDialog
     readonly property alias designAgainDialog: designAgainDialog
-    readonly property alias noLogoDialog: noLogoDialog
+    readonly property alias toast: toast
 
     readonly property bool compact: width < 760
     readonly property bool aiOn: ai?.enabled ?? false
@@ -117,10 +118,12 @@ T.Popup {
         if (editor.dirty && !editor.isNew || editor.isNew && editor.canUndo) discardDialog.open()
         else leave()
     }
-    function save(withoutLogo) {
-        const answer = editor.save(withoutLogo)
-        if (answer === "logoFailed") noLogoDialog.open()
-        else if (answer === "nothing" && !editor.dirty) leave()
+    function save() {
+        if (editor.save() === "nothing" && !editor.dirty) leave()
+    }
+    function tell(message) {
+        toast.message = message
+        toast.show()
     }
     function ask(words) {
         aiBar.prompt = ""
@@ -152,11 +155,8 @@ T.Popup {
         backend: win.ai?.backend ?? ""
         aiModel: win.ai?.model ?? ""
         onSaved: win.leave()
-        onSaveFailed: message => {
-            toast.message = message
-            toast.show()
-        }
-        onLogoChoiceNeeded: noLogoDialog.open()
+        onSaveFailed: message => win.tell(message)
+        onImageRefused: message => win.tell(message)
         onAiLabelChanged: if (aiLabel === "changed") win.changedAsk = aiAsked
         onLookingChanged: {
             if (looking) lookingDelay.restart()
@@ -187,9 +187,9 @@ T.Popup {
     // Only while the sheet is open: the Main window keeps the same keys for itself otherwise.
     KeyAction { action: "signature.askAi"; enabled: win.opened && win.aiOn && !win.html; onActivated: win.activeBar.focusField() }
     Shortcut { sequences: ["Ctrl+Z"]; enabled: win.opened && !win.textHasFocus(); onActivated: editor.undo() }
-    KeyAction { action: "signature.save"; enabled: win.opened; onActivated: if (editor.dirty && !win.busy) win.save(false) }
+    KeyAction { action: "signature.save"; enabled: win.opened; onActivated: if (editor.dirty && !win.busy) win.save() }
     KeyAction { action: "signature.toggleHtml"; enabled: win.opened; onActivated: { win.html = !win.html; win.selected = "" } }
-    Shortcut { sequences: ["Escape"]; enabled: win.opened && !discardDialog.visible && !designAgainDialog.visible && !noLogoDialog.visible && !inspector.colourOpen; onActivated: win.stepBack() }
+    Shortcut { sequences: ["Escape"]; enabled: win.opened && !discardDialog.visible && !designAgainDialog.visible && !inspector.colourOpen; onActivated: win.stepBack() }
 
     // The sheet's ground, clipped to its corners: a grab of the content item has no background.
     Rectangle { anchors.fill: parent; color: Theme.surface; radius: Theme.radiusXl }
@@ -243,10 +243,9 @@ T.Popup {
                 kbd: win.busy ? "" : Keymap.hint("signature.save")
                 enabled: editor.dirty && !win.busy
                 tooltip: win.busy ? qsTr("Stop the current change first") : ""
-                onClicked: win.save(false)
+                onClicked: win.save()
             }
-            // Saving: the word and a spinner; the button stays primary. With a logo on its way, it
-            // saves when the upload ends.
+            // Saving: the word and a spinner; the button stays primary.
             Rectangle {
                 objectName: "signatureSaving"
                 visible: editor.saving
@@ -256,9 +255,6 @@ T.Popup {
                 color: Theme.primary
                 Accessible.role: Accessible.Button
                 Accessible.name: qsTr("Saving")
-                Accessible.description: editor.logoState === "up" ? qsTr("Saves when the logo is uploaded") : ""
-                HoverHandler { id: savingHover }
-                Tooltip { text: qsTr("Saves when the logo is uploaded"); visible: savingHover.hovered && editor.logoState === "up" }
                 RowLayout {
                     id: savingRow
                     anchors.centerIn: parent
@@ -320,6 +316,16 @@ T.Popup {
                             onActivated: v => win.phone = v === "phone"
                         }
                         Item { Layout.fillWidth: true }
+                        Button {
+                            objectName: "signatureAddImage"
+                            visible: win.html
+                            variant: "ghost"
+                            size: "sm"
+                            icon.name: "image"
+                            text: qsTr("Image")
+                            tooltip: qsTr("Add an image from a file")
+                            onClicked: imageDialog.open()
+                        }
                         Button {
                             objectName: "signatureLog"
                             visible: win.aiOn
@@ -390,16 +396,8 @@ T.Popup {
                                 hovered: inspector.hovered
                                 busy: win.busy && !win.firstLoading
                                 skeleton: win.firstLoading
-                                logoFailed: editor.logoState === "failed"
                                 interactive: !win.busy
                                 onPicked: part => win.pick(part)
-                            }
-                            UnderLine {
-                                visible: editor.logoState === "failed"
-                                objectName: "signatureLogoFailedLine"
-                                icon: "alert"
-                                iconColor: Theme.danger
-                                text: qsTr("The logo did not upload. Mail you send now has no logo.")
                             }
                             UnderLine {
                                 visible: win.darkPaper && inspector.custom
@@ -557,13 +555,12 @@ T.Popup {
         danger: true
         onAccepted: editor.useDesignAgain()
     }
-    Dialog {
-        id: noLogoDialog
-        title: qsTr("Save without the logo?")
-        body: qsTr("Hyperbox could not upload the logo. You can save the signature now and add the logo later.")
-        cancelText: qsTr("Keep editing")
-        confirmText: qsTr("Save without logo")
-        onAccepted: win.save(true)
+    FileDialog {
+        id: imageDialog
+        title: qsTr("Choose an image")
+        fileMode: FileDialog.OpenFile
+        nameFilters: [qsTr("Images (*.png *.jpg *.jpeg *.gif)")]
+        onAccepted: editor.addImage(String(selectedFile))
     }
     Toast { id: toast; tone: "error"; icon: "alert" }
 }

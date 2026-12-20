@@ -1,16 +1,14 @@
 //! The signature as the window shows it and as mail sends it (no Qt; the window runs this on its
-//! worker thread): the preview HTML for the white and the dark paper, with the images as `data:`
-//! URLs so nothing is fetched, the mail HTML with the images on the image host, and the HTML
+//! worker thread): the preview HTML for the white and the dark paper, the mail HTML, and the HTML
 //! mode's code, one block per line.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use base64::Engine;
+use hyperbox_signature::embed::{self, Images};
 use hyperbox_signature::{
-    Design, IMAGE_HOST, Icons, LinkKind, LinkStyle, Paper, Policy, Rgb, Signature, icon_png,
-    kind_of, render, sanitize,
+    Design, Icons, LinkKind, LinkStyle, Paper, Policy, Rgb, SanitizeError, Signature, icon_png,
+    kind_of, remote_image, render, sanitize,
 };
-use sha2::{Digest, Sha256};
 
 /// The link icons drawn so far, by kind and tone (PNG bytes).
 #[derive(Default)]
@@ -25,20 +23,6 @@ impl IconCache {
             .or_insert_with(|| icon_png(kind, tone))
             .clone()
     }
-}
-
-/// The image host's address of these bytes: the host names an image by its SHA-256.
-pub fn hosted_url(bytes: &[u8], ext: &str) -> String {
-    let hash = Sha256::digest(bytes);
-    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{IMAGE_HOST}{hex}.{ext}")
-}
-
-pub fn data_url(bytes: &[u8], mime: &str) -> String {
-    format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    )
 }
 
 /// The link kinds the signature shows an icon for.
@@ -58,36 +42,13 @@ fn icon_kinds(sig: &Signature) -> Vec<LinkKind> {
     kinds
 }
 
-/// The icons of the signature: their PNG bytes and hosted addresses.
-pub struct IconSet {
-    pub hosted: Icons,
-    pub data: Icons,
-    pub pngs: Vec<Vec<u8>>,
-}
-
-pub fn icons(sig: &Signature, cache: &mut IconCache) -> IconSet {
+/// The icons of the signature, as `data:` URLs.
+pub fn icons(sig: &Signature, cache: &mut IconCache) -> Icons {
     let tone = sig.accent.tones().icon;
-    let mut set = IconSet {
-        hosted: Icons::new(),
-        data: Icons::new(),
-        pngs: Vec::new(),
-    };
-    for kind in icon_kinds(sig) {
-        if let Some(png) = cache.png(kind, tone) {
-            set.hosted.insert(kind, hosted_url(&png, "png"));
-            set.data.insert(kind, data_url(&png, "image/png"));
-            set.pngs.push(png);
-        }
-    }
-    set
-}
-
-/// An image's bytes as the preview shows them (the logo, an AI design's own images), by its
-/// hosted address.
-#[derive(Clone)]
-pub struct LocalLogo {
-    pub url: String,
-    pub data: String,
+    icon_kinds(sig)
+        .into_iter()
+        .filter_map(|kind| Some((kind, embed::data_url(&cache.png(kind, tone)?, "image/png"))))
+        .collect()
 }
 
 /// What the window shows for one signature.
@@ -95,57 +56,57 @@ pub struct LocalLogo {
 pub struct Rendered {
     pub light: String,
     pub dark: String,
-    /// The HTML mode's code.
+    /// The HTML mode's code, with a short reference in the place of each embedded image.
     pub source: String,
+    /// The images those references name.
+    pub embedded: Images,
+    /// The `https:` images the signature shows.
+    pub remote: Vec<String>,
 }
 
 fn page(body: &str) -> String {
     format!("<html><body style=\"margin:0\">{body}</body></html>")
 }
 
-/// The mail HTML: the images on the image host, through the sanitizer.
-pub fn mail_html(sig: &Signature, set: &IconSet) -> Option<String> {
-    let html = render(sig, &set.hosted, Paper::Light);
-    sanitize(&html, &Policy::default()).ok().map(|c| c.html)
+/// The mail HTML through the sanitizer: the logo file, the link icons and the images of the
+/// design are in it, as `data:` URLs (the send makes them parts of the mail).
+pub fn mail_html(sig: &Signature, cache: &mut IconCache) -> Result<String, SanitizeError> {
+    let html = render(sig, &icons(sig, cache), Paper::Light);
+    sanitize(&html, &Policy::default()).map(|c| c.html)
 }
 
-pub fn render_all(sig: &Signature, cache: &mut IconCache, images: &[LocalLogo]) -> Rendered {
-    let set = icons(sig, cache);
-    // The preview: the same HTML with the images as data, so nothing is fetched.
+/// Draws the signature. `fetched` holds the `https:` images Hyperbox has, as `data:` URLs by their
+/// address; another one keeps its address.
+pub fn render_all(
+    sig: &Signature,
+    cache: &mut IconCache,
+    fetched: &HashMap<String, String>,
+) -> Rendered {
+    let icons = icons(sig, cache);
     let mut shown = sig.clone();
     if shown.design == Design::Custom
         && let Ok(clean) = sanitize(&shown.html, &Policy::default())
     {
         shown.html = clean.html;
     }
-    if let Some(own) = shown.fields.logo.as_mut()
-        && let Some(local) = images.iter().find(|i| i.url == own.url)
-    {
-        own.url = local.data.clone();
-    }
-    let swap = |html: String| {
-        let mut html = html;
-        for (kind, hosted) in &set.hosted {
-            if let Some(data) = set.data.get(kind) {
-                html = html.replace(hosted.as_str(), data);
-            }
-        }
-        for image in images {
-            html = html.replace(image.url.as_str(), &image.data);
-        }
-        html
-    };
-    let light = swap(render(&shown, &set.data, Paper::Light));
-    let dark = swap(render(&shown, &set.data, Paper::Dark));
+    let light = render(&shown, &icons, Paper::Light);
+    let dark = render(&shown, &icons, Paper::Dark);
+    let mut embedded = Images::new();
     let source = if sig.design == Design::Custom {
-        sig.html.clone()
+        embed::pack(&sig.html, &mut embedded)
     } else {
-        pretty(&render(sig, &set.hosted, Paper::Light))
+        pretty(&embed::pack(&light, &mut embedded))
     };
+    let swap = |html: &str| embed::map_sources(html, |src| fetched.get(src).cloned());
     Rendered {
-        light: page(&light),
-        dark: page(&dark),
+        remote: embed::sources(&light)
+            .iter()
+            .filter_map(|src| remote_image(src))
+            .collect(),
+        light: page(&swap(&light)),
+        dark: page(&swap(&dark)),
         source,
+        embedded,
     }
 }
 
@@ -181,7 +142,9 @@ mod tests {
     use super::*;
     use hyperbox_signature::{Builtin, Fields, Link, Logo, LogoSize};
 
-    fn sig() -> Signature {
+    const REMOTE: &str = "https://example.com/banner.png?a=1&b=2";
+
+    fn sig(logo: &str) -> Signature {
         Signature::builtin(
             Builtin::Side,
             Fields {
@@ -192,7 +155,7 @@ mod tests {
                     label: None,
                 }],
                 logo: Some(Logo {
-                    url: hosted_url(b"logo", "png"),
+                    url: logo.into(),
                     width: 256,
                     height: 256,
                     size: LogoSize::M,
@@ -202,32 +165,50 @@ mod tests {
         )
     }
 
-    #[test]
-    fn the_preview_fetches_nothing_and_the_mail_uses_the_host() {
-        let s = sig();
-        let logo = LocalLogo {
-            url: s.fields.logo.as_ref().unwrap().url.clone(),
-            data: data_url(b"logo", "image/png"),
-        };
-        let mut cache = IconCache::default();
-        let r = render_all(&s, &mut cache, &[logo]);
-        for html in [&r.light, &r.dark] {
-            assert!(!html.contains(IMAGE_HOST), "{html}");
-            assert!(html.contains("data:image/png;base64,"));
-            assert!(html.contains("data-hb=\"name\""));
-        }
-        assert!(
-            r.source.contains(IMAGE_HOST),
-            "the code shows the hosted images"
-        );
-        let mail = mail_html(&s, &icons(&s, &mut cache)).unwrap();
-        assert!(mail.contains(IMAGE_HOST) && !mail.contains("data:"));
+    fn png() -> String {
+        let icon = icon_png(LinkKind::Website, Rgb::new(1, 2, 3)).unwrap();
+        embed::data_url(&icon, "image/png")
     }
 
     #[test]
-    fn hosted_urls_are_the_hosts_names() {
-        let url = hosted_url(b"abc", "png");
-        assert!(hyperbox_signature::is_hosted_image(&url), "{url}");
+    fn an_embedded_logo_shows_everywhere_and_fetches_nothing() {
+        let (logo, mut cache) = (png(), IconCache::default());
+        let s = sig(&logo);
+        let r = render_all(&s, &mut cache, &HashMap::new());
+        for html in [&r.light, &r.dark, &mail_html(&s, &mut cache).unwrap()] {
+            assert!(html.contains(&logo) && !html.contains("hb-embedded:"));
+            assert!(html.contains("data-hb=\"name\""));
+            assert_eq!(html.matches("src=\"data:image/png;base64,").count(), 2);
+        }
+        assert!(r.remote.is_empty(), "nothing to fetch: {:?}", r.remote);
+        // The code stays short, and its references give the same HTML back.
+        assert!(!r.source.contains("base64"), "{}", r.source);
+        assert_eq!(r.embedded.len(), 2);
+        assert!(embed::unpack(&r.source, &r.embedded).contains(&logo));
+    }
+
+    #[test]
+    fn a_remote_image_shows_once_it_is_fetched_and_the_mail_keeps_its_address() {
+        let mut cache = IconCache::default();
+        let mut s = sig(REMOTE);
+        s.design = Design::Custom;
+        s.html = format!(
+            "<p>Lina</p><img src=\"{0}\"><img src=\"http://example.com/a.png\"><a href=\"{0}\">x</a>",
+            REMOTE.replace('&', "&amp;")
+        );
+        let r = render_all(&s, &mut cache, &HashMap::new());
+        assert_eq!(r.remote, [REMOTE]);
+        assert!(r.light.contains("src=\"https://example.com/banner.png"));
+        let fetched = [(REMOTE.to_owned(), png())].into();
+        let r = render_all(&s, &mut cache, &fetched);
+        assert_eq!(r.remote, [REMOTE]);
+        for html in [&r.light, &r.dark] {
+            assert!(html.contains(&png()), "{html}");
+            assert!(!html.contains("src=\"https:"), "{html}");
+            assert!(html.contains("href=\"https://example.com"), "only images");
+        }
+        let mail = mail_html(&s, &mut cache).unwrap();
+        assert!(mail.contains("src=\"https://example.com/banner.png") && !mail.contains("data:"));
     }
 
     #[test]

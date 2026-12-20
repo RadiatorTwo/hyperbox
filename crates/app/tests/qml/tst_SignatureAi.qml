@@ -69,7 +69,7 @@ Item {
                   test.win.leave()
                   test.win.ai = aiOn
                   test.win.editor.searchPath = test.fake("signature")
-                  test.win.editor.uploadMode = "hold"
+                  test.win.editor.offline = true
                   test.win.editor.sentFixture = JSON.stringify([0, 1, 2].map(i => "Hi,\n\nNote " + i + ".\n\nBest,\nLina\n\n" + test.block))
               } },
             { what: "closed", until: () => !test.win.visible,

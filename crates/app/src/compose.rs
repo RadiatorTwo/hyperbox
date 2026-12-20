@@ -27,7 +27,9 @@ pub use contacts::{Contacts, Person};
 
 use std::collections::HashSet;
 
-use hyperbox_core::contract::model::{Address, Draft, MessageBody, MessageMeta, Timestamp};
+use hyperbox_core::contract::model::{
+    Address, Draft, DraftAttachment, MessageBody, MessageMeta, Timestamp,
+};
 use serde::{Deserialize, Serialize};
 
 use rich::{QUOTE_STYLE, Rich, escape};
@@ -358,6 +360,7 @@ impl Request {
         let body = self.body(original, offset);
         draft.text = body.text;
         draft.html = body.html;
+        draft.attachments = body.images;
         Ok(draft)
     }
 
@@ -381,23 +384,26 @@ impl Request {
             Some(Placed::Block(sends, _)) => (None, Some(sends)),
             _ => (None, None),
         };
+        let (block_html, images) = match above.or(last).filter(|_| !self.plain) {
+            Some(block) => block.mail(),
+            None => Default::default(),
+        };
         // The HTML of the person's text, with an empty line before what follows it.
         let typed_html = (!self.plain).then(|| {
             let mut html = formatted
                 .unwrap_or_else(|| Rich::from_text(&typed))
                 .mail_html();
-            if let Some(block) = above {
+            if above.is_some() {
                 if !html.is_empty() {
                     html.push_str(GAP);
                 }
-                html.push_str(&block.html);
+                html.push_str(&block_html);
             }
             let gap = if html.is_empty() { "" } else { GAP };
             (html, gap)
         });
         let typed = match above {
-            Some(block) if typed.trim().is_empty() => format!("-- \n{}", block.text),
-            Some(block) => format!("{}\n\n-- \n{}", typed.trim_end(), block.text),
+            Some(block) => signed_text(&typed, block),
             None => typed,
         };
         let mut text = typed.clone();
@@ -451,10 +457,10 @@ impl Request {
             _ => {}
         }
         if let Some(block) = last {
-            text = format!("{}\n\n-- \n{}", text.trim_end(), block.text);
+            text = signed_text(&text, block);
             if let Some(content) = &mut html {
                 content.push_str(GAP);
-                content.push_str(&block.html);
+                content.push_str(&block_html);
             }
         }
         Body {
@@ -465,6 +471,15 @@ impl Request {
                      </body></html>"
                 )
             }),
+            images: images
+                .into_iter()
+                .map(|image| DraftAttachment {
+                    name: image.name,
+                    mime_type: image.mime.to_owned(),
+                    data: image.bytes,
+                    content_id: Some(image.content_id),
+                })
+                .collect(),
         }
     }
 }
@@ -508,6 +523,7 @@ impl Request {
                 sender::Sending {
                     html: rich.mail_html(),
                     text: rich.text().trim_end().to_owned(),
+                    images: Default::default(),
                 },
                 true,
             )
@@ -602,6 +618,19 @@ fn attribution(meta: &MessageMeta, offset: i32) -> String {
 pub struct Body {
     pub text: String,
     pub html: Option<String>,
+    /// The images of the signature, which the HTML shows by `cid:`. The person's own inline
+    /// images are the draft's files.
+    pub images: Vec<DraftAttachment>,
+}
+
+/// `text` with the signature block's lines under the "-- " line.
+fn signed_text(text: &str, block: &sender::Sending) -> String {
+    let text = text.trim_end();
+    match (text.is_empty(), block.text.is_empty()) {
+        (_, true) => text.to_owned(),
+        (true, false) => format!("-- \n{}", block.text),
+        (false, false) => format!("{text}\n\n-- \n{}", block.text),
+    }
 }
 
 /// The original's text part, or the text of its HTML part when it has no text.
@@ -1775,6 +1804,85 @@ mod tests {
             out.text.unwrap().replace("\r\n", "\n").trim_end(),
             format!("Here it is.\n\n{BLOCK_TEXT}")
         );
+    }
+
+    /// A signature with a file, an image in its HTML and an `https:` image, as the window saves it.
+    fn with_images() -> (serde_json::Value, [Vec<u8>; 2]) {
+        use hyperbox_signature::{LinkKind, Rgb, Signature, embed, icon_png};
+        let png = |n| icon_png(LinkKind::Website, Rgb::new(n, 0, 0)).unwrap();
+        let images = [png(1), png(200)];
+        let [logo, seal] = images
+            .each_ref()
+            .map(|bytes| embed::data_url(bytes, "image/png"));
+        let sig = Signature::from_stored(&serde_json::json!({
+            "v": 2, "design": "custom",
+            "html": format!(
+                "<p>Lina Haddad</p><img src=\"{logo}\"><img src=\"{seal}\"><img src=\"{logo}\">\
+                 <img src=\"https://example.com/banner.png\">"
+            ),
+        }))
+        .unwrap();
+        (
+            crate::signature_editor::stored_with_mail(&sig).unwrap(),
+            images,
+        )
+    }
+
+    #[test]
+    fn the_images_of_a_signature_are_parts_of_the_mail() {
+        let (stored, images) = with_images();
+        let m = meta(lina(), vec![person(None, ME)], vec![]);
+        let original = body(Some("Is 8 fine?"), None);
+        for (kind, below) in [
+            (Kind::New, false),
+            (Kind::Reply, false),
+            (Kind::Reply, true),
+            (Kind::Forward, false),
+        ] {
+            let request = block(kind, "<p>Yes.</p>", stored.clone(), below);
+            let original = (kind != Kind::New).then_some((&m, &original));
+            let draft = request.draft(original, 0).unwrap();
+            let html = draft.html.clone().unwrap();
+            assert!(!html.contains("data:") && !html.contains("hb-embedded:"));
+            assert!(html.contains("src=\"https://example.com/banner.png\""));
+            let parts: Vec<&Vec<u8>> = draft.attachments.iter().map(|a| &a.data).collect();
+            assert_eq!(parts, [&images[0], &images[1]], "each once");
+            for file in &draft.attachments {
+                let cid = file.content_id.as_deref().unwrap();
+                assert!(html.contains(&format!("src=\"cid:{cid}\"")), "{html}");
+            }
+            // The saved draft is the same mail.
+            assert_eq!(request.body(original, 0).images, draft.attachments);
+            let (raw, _, _) = sent(draft.clone());
+            assert!(raw.contains("multipart/related"), "{raw}");
+            let parts = hyperbox_mime::content_parts(raw.as_bytes());
+            for file in &draft.attachments {
+                assert!(
+                    parts
+                        .iter()
+                        .any(|p| p.id == file.content_id && p.data == file.data),
+                    "the mail has the part"
+                );
+            }
+        }
+        // Plain text mode sends no picture.
+        let plain = Request {
+            plain: true,
+            text: "Yes.".into(),
+            ..block(Kind::New, "", stored, false)
+        };
+        let draft = plain.draft(None, 0).unwrap();
+        assert!(draft.html.is_none() && draft.attachments.is_empty());
+    }
+
+    #[test]
+    fn a_signature_of_one_picture_adds_no_empty_line_to_the_text() {
+        let stored = serde_json::json!({
+            "v": 2, "design": "custom", "html": "<img src=\"https://example.com/card.png\">",
+        });
+        let body = block(Kind::New, "<p>Here it is.</p>", stored, false).body(None, 0);
+        assert_eq!(body.text, "Here it is.\n");
+        assert!(body.html.unwrap().contains("https://example.com/card.png"));
     }
 
     #[test]

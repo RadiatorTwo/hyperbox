@@ -1,11 +1,11 @@
 //! `SignatureEditor`, the bridge of the signature window (docs/adr/0025): one designed signature
-//! for one address, its edits and Undo, the preview HTML, the logo upload, the sent-mail finder
+//! for one address, its edits and Undo, the preview HTML, the logo, the sent-mail finder
 //! and the AI runs.
 //!
 //! Nothing slow runs on the GUI thread. The preview is drawn on the editor's own worker thread
-//! (the HTML, the link icons as PNG); a logo is read there too. The logo upload, the sent-mail
-//! search and the save run on the mail runtime; an AI run has a thread with its own runtime. Each
-//! answer comes back through `qt_thread()` and counts only when it is still the newest.
+//! (the HTML, the link icons as PNG); a logo is read there too. The sent-mail search, the download
+//! of an `https:` image for the preview and the save run on the mail runtime; an AI run has a
+//! thread with its own runtime. Each answer comes back through `qt_thread()` and counts only when it is still the newest.
 
 #[cxx_qt::bridge]
 pub mod qobject {
@@ -65,14 +65,12 @@ pub mod qobject {
         /// messages) or `none`.
         #[qproperty(QString, start_note, cxx_name = "startNote")]
         #[qproperty(i32, found_count, cxx_name = "foundCount")]
-        /// `""`, `up` (uploading) or `failed`; the file's name, its size line, the picture as data
-        /// and why a file was refused.
-        #[qproperty(QString, logo_state, cxx_name = "logoState")]
+        /// The logo's file name, its size line, the picture as data and why a file was refused.
         #[qproperty(QString, logo_name, cxx_name = "logoName")]
         #[qproperty(QString, logo_meta, cxx_name = "logoMeta")]
         #[qproperty(QString, logo_image, cxx_name = "logoImage")]
         #[qproperty(QString, logo_error, cxx_name = "logoError")]
-        /// Save waits for the logo upload.
+        /// The save runs.
         #[qproperty(bool, saving)]
         /// The link icons for the inspector: `{ kind: { field, row } }` with `field` and `row`
         /// each `{ dark, light }` data URLs.
@@ -80,8 +78,8 @@ pub mod qobject {
         /// For tests and captures: only these folders are searched for the AI backends (as
         /// `AiBackends.searchPath`), so a real backend is never found or started.
         #[qproperty(QString, search_path, READ, WRITE, NOTIFY, cxx_name = "searchPath")]
-        /// For tests and captures: `hold` (an upload never ends), `fail` or `ok`; never the network.
-        #[qproperty(QString, upload_mode, READ, WRITE, NOTIFY, cxx_name = "uploadMode")]
+        /// For tests and captures: no `https:` image is fetched.
+        #[qproperty(bool, offline, READ, WRITE, NOTIFY)]
         /// For tests and captures: the sent messages' text as a JSON array, in place of the store
         /// (`hold`: a search that never ends).
         #[qproperty(QString, sent_fixture, READ, WRITE, NOTIFY, cxx_name = "sentFixture")]
@@ -127,13 +125,15 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "removeLogo"]
         fn remove_logo(self: Pin<&mut SignatureEditor>);
-        /// Reads the file at `path` as the logo and uploads it.
+        /// Reads the file at `path` as the logo. It stays on this computer, in the signature.
         #[qinvokable]
         #[cxx_name = "chooseLogo"]
         fn choose_logo(self: Pin<&mut SignatureEditor>, path: &QString);
+        /// Reads the file at `path` as an image for the person's own HTML: `imageAdded` gives its
+        /// code, or `imageRefused` why not.
         #[qinvokable]
-        #[cxx_name = "retryLogo"]
-        fn retry_logo(self: Pin<&mut SignatureEditor>);
+        #[cxx_name = "addImage"]
+        fn add_image(self: Pin<&mut SignatureEditor>, path: &QString);
         /// The HTML mode's code: the signature becomes the person's own HTML.
         #[qinvokable]
         #[cxx_name = "setCustomHtml"]
@@ -152,10 +152,9 @@ pub mod qobject {
         /// Stops the AI run; the signature stays as it was.
         #[qinvokable]
         fn stop(self: Pin<&mut SignatureEditor>);
-        /// Saves: `saved` (it saves now), `waiting` (after the logo upload), `logoFailed` (ask
-        /// first), `busy` or `nothing`. `withoutLogo` removes a logo that did not upload first.
+        /// Saves: `saved` (it saves now), `busy` or `nothing`.
         #[qinvokable]
-        fn save(self: Pin<&mut SignatureEditor>, without_logo: bool) -> QString;
+        fn save(self: Pin<&mut SignatureEditor>) -> QString;
         /// `{ l, c, h (degrees), lifted }` of `#rrggbb`: `lifted` when links use a darker tone.
         #[qinvokable]
         #[cxx_name = "colorInfo"]
@@ -176,10 +175,13 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "saveFailed"]
         fn save_failed(self: Pin<&mut SignatureEditor>, message: QString);
-        /// A save that waited for the logo found that it did not upload: ask first.
+        /// The code of an image from `addImage`, for the HTML mode.
         #[qsignal]
-        #[cxx_name = "logoChoiceNeeded"]
-        fn logo_choice_needed(self: Pin<&mut SignatureEditor>);
+        #[cxx_name = "imageAdded"]
+        fn image_added(self: Pin<&mut SignatureEditor>, code: QString);
+        #[qsignal]
+        #[cxx_name = "imageRefused"]
+        fn image_refused(self: Pin<&mut SignatureEditor>, message: QString);
     }
     impl cxx_qt::Threading for SignatureEditor {}
 }
@@ -188,7 +190,8 @@ pub(crate) mod edit;
 mod logo;
 pub(crate) mod preview;
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc;
 
@@ -201,15 +204,16 @@ use hyperbox_signature::ai::{
     with_tools,
 };
 use hyperbox_signature::color::Oklch;
+use hyperbox_signature::embed::{self, Image, Images};
 use hyperbox_signature::site::Site;
-use hyperbox_signature::{Accent, Design, ImageHost, Logo, LogoSize, Rgb, Signature, StoredError};
+use hyperbox_signature::{Accent, Design, Logo, LogoSize, Rgb, Signature, StoredError};
 use serde_json::{Value, json};
 
 use crate::ai_run::{self, Runs, Spec, Update};
 use crate::compose::sender;
 use crate::service::service;
 use edit::Edits;
-use preview::{IconCache, LocalLogo, Rendered};
+use preview::{IconCache, Rendered};
 
 /// How many sent messages the finder reads.
 const SENT_MESSAGES: usize = 30;
@@ -219,10 +223,10 @@ enum Job {
     Render {
         generation: u64,
         sig: Box<Signature>,
-        /// The images the preview shows from memory: the logo and an AI design's own.
-        images: Vec<LocalLogo>,
+        /// The `https:` images the preview has, as data.
+        fetched: HashMap<String, String>,
     },
-    /// The stored form with its mail HTML, and the icons to upload.
+    /// The stored form with its mail HTML.
     Save {
         generation: u64,
         sig: Box<Signature>,
@@ -231,21 +235,11 @@ enum Job {
         generation: u64,
         path: PathBuf,
     },
+    Image {
+        generation: u64,
+        path: PathBuf,
+    },
     Glyphs,
-}
-
-#[derive(Clone)]
-struct KnownLogo {
-    data: String,
-    name: String,
-    meta: String,
-}
-
-/// A logo picked in this window: its bytes, until the image host has them.
-#[derive(Clone)]
-struct PickedLogo {
-    bytes: Vec<u8>,
-    local: LocalLogo,
 }
 
 pub struct SignatureEditorRust {
@@ -275,7 +269,6 @@ pub struct SignatureEditorRust {
     looking: bool,
     start_note: QString,
     found_count: i32,
-    logo_state: QString,
     logo_name: QString,
     logo_meta: QString,
     logo_image: QString,
@@ -283,31 +276,33 @@ pub struct SignatureEditorRust {
     saving: bool,
     glyphs_json: QString,
     search_path: QString,
-    upload_mode: QString,
+    offline: bool,
     sent_fixture: QString,
     // Not properties.
     edits: Option<Edits>,
     worker: Option<mpsc::Sender<Job>>,
-    /// The newest render, AI run, search, upload and save: an older answer is dropped.
+    /// The newest render, AI run, search, picked logo and save: an older answer is dropped.
     render_generation: u64,
     open_generation: u64,
     /// Stop pressed while the sent-mail search runs: the search then starts no suggestion.
     held: bool,
-    upload_generation: u64,
+    logo_generation: u64,
     /// The AI run on show.
     ai: Runs,
     /// The kind and the marks of the change the next render shows.
     pending_kind: &'static str,
     pending_marks: String,
     found: Option<String>,
-    picked: Option<PickedLogo>,
-    /// The logos this window has the bytes of (picked or fetched), by their hosted address: the
-    /// preview shows them as data, with their file name and size line.
-    known: std::collections::HashMap<String, KnownLogo>,
-    /// The bytes of the images AI made in this window, by host address: Save uploads the ones
-    /// the saved signature shows.
-    made: std::collections::HashMap<String, Vec<u8>>,
-    save_waits: bool,
+    /// The file or site names of the logos picked or found in this window, by their address.
+    logo_names: HashMap<String, String>,
+    /// The logo on show: its address, and whether its picture was there.
+    logo_shown: Option<(String, bool)>,
+    /// The `https:` images of signatures, as `data:` URLs by their address, and the ones asked for
+    /// since this signature opened.
+    fetched: HashMap<String, String>,
+    asked: HashSet<String>,
+    /// The images that the references in the HTML mode's code name.
+    embedded: Images,
 }
 
 impl Default for SignatureEditorRust {
@@ -339,7 +334,6 @@ impl Default for SignatureEditorRust {
             looking: false,
             start_note: QString::default(),
             found_count: 0,
-            logo_state: QString::default(),
             logo_name: QString::default(),
             logo_meta: QString::default(),
             logo_image: QString::default(),
@@ -347,22 +341,23 @@ impl Default for SignatureEditorRust {
             saving: false,
             glyphs_json: QString::from("{}"),
             search_path: QString::default(),
-            upload_mode: QString::default(),
+            offline: false,
             sent_fixture: QString::default(),
             edits: None,
             worker: None,
             render_generation: 0,
             open_generation: 0,
             held: false,
-            upload_generation: 0,
+            logo_generation: 0,
             ai: Runs::default(),
             pending_kind: "fresh",
             pending_marks: String::new(),
             found: None,
-            picked: None,
-            known: Default::default(),
-            made: Default::default(),
-            save_waits: false,
+            logo_names: Default::default(),
+            logo_shown: None,
+            fetched: Default::default(),
+            asked: Default::default(),
+            embedded: Default::default(),
         }
     }
 }
@@ -370,8 +365,10 @@ impl Default for SignatureEditorRust {
 /// What the worker sends back.
 enum Done {
     Render(u64, Rendered),
-    Save(u64, Result<(Value, Vec<Vec<u8>>), String>),
-    Logo(u64, Result<logo::Picked, String>),
+    Save(u64, Result<Value, String>),
+    Logo(u64, String, Result<Image, String>),
+    /// The code of an image for the person's own HTML.
+    Image(u64, Result<String, String>),
     Glyphs(String),
 }
 
@@ -403,34 +400,28 @@ fn answer(job: Job, cache: &mut IconCache, done: &impl Fn(Done) -> bool) -> bool
         Job::Render {
             generation,
             sig,
-            images,
+            fetched,
         } => done(Done::Render(
             generation,
-            preview::render_all(&sig, cache, &images),
+            preview::render_all(&sig, cache, &fetched),
         )),
-        Job::Save { generation, sig } => {
-            let set = preview::icons(&sig, cache);
-            let result = preview::mail_html(&sig, &set)
-                .ok_or_else(|| {
-                    "The signature is too large. Hyperbox takes at most 64 KB.".to_owned()
-                })
-                .map(|mail| {
-                    let mut stored = sig.to_stored();
-                    if let Some(o) = stored.as_object_mut() {
-                        o.insert(sender::MAIL_HTML.into(), Value::String(mail));
-                    }
-                    (stored, set.pngs)
-                });
-            done(Done::Save(generation, result))
-        }
+        Job::Save { generation, sig } => done(Done::Save(generation, stored(&sig, cache))),
         Job::Logo { generation, path } => {
-            let result = std::fs::read(&path)
-                .map_err(|_| "Hyperbox could not read this file.".to_owned())
-                .and_then(|bytes| logo::read(bytes).map_err(str::to_owned));
-            done(Done::Logo(generation, result))
+            let image = logo::read(&path);
+            done(Done::Logo(generation, file_name(&path), image))
+        }
+        Job::Image { generation, path } => {
+            let code = logo::read(&path).map(|image| logo::code(&image, &file_name(&path)));
+            done(Done::Image(generation, code))
         }
         Job::Glyphs => done(Done::Glyphs(glyphs(cache))),
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The link icons in the inspector's colours: in a field (`#d4d4d8` on dark, `#3f3f46` on light)
@@ -443,7 +434,7 @@ fn glyphs(cache: &mut IconCache) -> String {
             let mut url = |hex: &str| {
                 cache
                     .png(kind, tone(hex))
-                    .map(|png| preview::data_url(&png, "image/png"))
+                    .map(|png| embed::data_url(&png, "image/png"))
                     .unwrap_or_default()
             };
             json!({ "dark": url(dark), "light": url(light) })
@@ -461,33 +452,6 @@ const MAKING_IMAGES: &str = "images";
 /// What a signature run gives: the answer, the images made for it, and the signature it
 /// started from.
 type RunResult = (Answer, Vec<images::Made>, Signature);
-
-/// The hosted images of an HTML (an AI design's own images).
-fn html_images(html: &str) -> Vec<String> {
-    let mut urls = Vec::new();
-    let mut rest = html;
-    while let Some(at) = rest.find(hyperbox_signature::IMAGE_HOST) {
-        let tail = &rest[at..];
-        let end = tail.find(['"', '\'', ' ', '>']).unwrap_or(tail.len());
-        let url = &tail[..end];
-        if hyperbox_signature::is_hosted_image(url) && !urls.iter().any(|u| u == url) {
-            urls.push(url.to_owned());
-        }
-        rest = &tail[end..];
-    }
-    urls
-}
-
-/// Every hosted image the signature shows: the logo and an AI design's own.
-fn image_urls(sig: &Signature) -> Vec<String> {
-    let mut urls: Vec<String> = sig.fields.logo.iter().map(|l| l.url.clone()).collect();
-    for url in html_images(&sig.html) {
-        if !urls.contains(&url) {
-            urls.push(url);
-        }
-    }
-    urls
-}
 
 fn degrees(radians: f64) -> f64 {
     (radians.to_degrees() + 360.0) % 360.0
@@ -542,6 +506,7 @@ impl qobject::SignatureEditor {
                 if generation != self.rust().render_generation {
                     return;
                 }
+                self.as_mut().rust_mut().embedded.extend(rendered.embedded);
                 let kind = self.rust().pending_kind;
                 let marks = std::mem::take(&mut self.as_mut().rust_mut().pending_marks);
                 self.as_mut()
@@ -554,30 +519,54 @@ impl qobject::SignatureEditor {
                 self.as_mut().set_marked(QString::from(marks.as_str()));
                 let revision = self.rust().revision + 1;
                 self.as_mut().set_revision(revision);
+                for url in rendered.remote {
+                    self.as_mut().fetch_image(url);
+                }
             }
             Done::Save(generation, result) => {
                 if generation != self.rust().render_generation {
                     // Changed while the save was made: make it again from the newest.
-                    if self.rust().saving || self.rust().save_waits {
+                    if self.rust().saving {
                         self.as_mut().start_save();
                     }
                     return;
                 }
                 match result {
-                    Ok((stored, icons)) => self.store(stored, icons),
+                    Ok(stored) => self.store(stored),
                     Err(message) => {
                         self.as_mut().set_saving(false);
                         self.save_failed(QString::from(message.as_str()));
                     }
                 }
             }
-            Done::Logo(generation, result) => {
-                if generation != self.rust().upload_generation {
+            Done::Logo(generation, name, result) => {
+                if generation != self.rust().logo_generation {
                     return;
                 }
                 match result {
-                    Ok(picked) => self.take_logo(picked),
+                    Ok(image) => {
+                        let logo = self.as_mut().named_logo(&image, name);
+                        self.apply(
+                            |s| {
+                                let size = s.fields.logo.as_ref().map_or(LogoSize::M, |l| l.size);
+                                s.fields.logo = Some(Logo { size, ..logo });
+                            },
+                            None,
+                        );
+                    }
                     Err(message) => self.set_logo_error(QString::from(message.as_str())),
+                }
+            }
+            Done::Image(generation, result) => {
+                if generation != self.rust().open_generation {
+                    return;
+                }
+                match result {
+                    Ok(code) => {
+                        let code = embed::pack(&code, &mut self.as_mut().rust_mut().embedded);
+                        self.image_added(QString::from(code.as_str()));
+                    }
+                    Err(message) => self.image_refused(QString::from(message.as_str())),
                 }
             }
             Done::Glyphs(json) => self.set_glyphs_json(QString::from(json.as_str())),
@@ -594,15 +583,8 @@ impl qobject::SignatureEditor {
         self.as_mut().set_model_json(QString::from(model.as_str()));
         self.as_mut().set_dirty(dirty);
         self.as_mut().set_can_undo(can_undo);
-        let images: Vec<LocalLogo> = image_urls(&sig)
-            .into_iter()
-            .filter_map(|url| {
-                self.rust().known.get(&url).map(|k| LocalLogo {
-                    data: k.data.clone(),
-                    url,
-                })
-            })
-            .collect();
+        self.as_mut().show_logo();
+        let fetched = self.rust().fetched.clone();
         let generation = {
             let mut rust = self.as_mut().rust_mut();
             rust.render_generation += 1;
@@ -613,7 +595,7 @@ impl qobject::SignatureEditor {
         self.send(Job::Render {
             generation,
             sig: Box::new(sig),
-            images,
+            fetched,
         });
     }
 
@@ -664,11 +646,11 @@ impl qobject::SignatureEditor {
             rust.edits = Some(Edits::new(sig, saved));
             rust.open_generation += 1;
             rust.ai.stop();
-            rust.upload_generation += 1;
+            rust.logo_generation += 1;
             rust.held = false;
             rust.found = None;
-            rust.picked = None;
-            rust.save_waits = false;
+            rust.asked.clear();
+            rust.embedded.clear();
         }
         self.as_mut().set_account(account);
         self.as_mut().set_address(address.clone());
@@ -680,26 +662,8 @@ impl qobject::SignatureEditor {
         self.as_mut().set_writing_first(false);
         self.as_mut().set_looking(false);
         self.as_mut().set_start_note(QString::default());
-        self.as_mut().set_logo_state(QString::default());
         self.as_mut().set_logo_error(QString::default());
-        self.as_mut().set_logo_image(QString::default());
         self.as_mut().set_saving(false);
-        let logo = self.edits().and_then(|e| e.sig.fields.logo.clone());
-        let known = logo
-            .as_ref()
-            .and_then(|l| self.rust().known.get(&l.url).cloned());
-        let (name, meta, image) = match (&logo, known) {
-            (_, Some(k)) => (k.name, k.meta, k.data),
-            (Some(l), None) => (
-                "Logo".to_owned(),
-                format!("{} × {}", l.width, l.height),
-                String::new(),
-            ),
-            (None, None) => Default::default(),
-        };
-        self.as_mut().set_logo_name(QString::from(name.as_str()));
-        self.as_mut().set_logo_meta(QString::from(meta.as_str()));
-        self.as_mut().set_logo_image(QString::from(image.as_str()));
         let env_path = self.search_path().to_string();
         let chosen = self.backend().to_string();
         let name = ai_run::pick_backend(&chosen, &ai_run::env(&env_path)).name();
@@ -707,56 +671,12 @@ impl qobject::SignatureEditor {
         if self.rust().glyphs_json.to_string() == "{}" {
             self.as_mut().send(Job::Glyphs);
         }
-        if let Some(l) = logo.filter(|_| image.is_empty()) {
-            self.as_mut().fetch_logo(l);
-        }
-        let own: Vec<String> = self
-            .edits()
-            .map(|e| html_images(&e.sig.html))
-            .unwrap_or_default();
-        for url in own {
-            self.as_mut().fetch_image(url);
-        }
         self.refresh("fresh", String::new());
     }
 
-    /// A saved logo, fetched once for the preview (the mail shows it from the image host).
-    fn fetch_logo(self: Pin<&mut Self>, logo: Logo) {
-        if !hyperbox_signature::is_hosted_image(&logo.url) || !self.upload_mode().is_empty() {
-            return;
-        }
-        let qt = self.qt_thread();
-        let generation = self.rust().open_generation;
-        crate::thread_reader::image_runtime().spawn(async move {
-            let Some(bytes) = crate::thread_reader::remote_image(&logo.url).await else {
-                return;
-            };
-            let Ok(picked) = logo::read(bytes) else {
-                return;
-            };
-            let _ = qt.queue(move |mut editor| {
-                if editor.rust().open_generation != generation {
-                    return;
-                }
-                let data = preview::data_url(&picked.bytes, picked.mime);
-                editor.as_mut().set_logo_image(QString::from(data.as_str()));
-                let meta = format!("{} × {}", picked.width, picked.height);
-                editor.as_mut().rust_mut().known.insert(
-                    logo.url,
-                    KnownLogo {
-                        data,
-                        name: "Logo".into(),
-                        meta,
-                    },
-                );
-                editor.refresh("paint", String::new());
-            });
-        });
-    }
-
-    /// An AI design's own image, fetched once for the preview.
-    fn fetch_image(self: Pin<&mut Self>, url: String) {
-        if self.rust().known.contains_key(&url) || !self.upload_mode().is_empty() {
+    /// Fetches an `https:` image of the signature, once per window, for the preview.
+    fn fetch_image(mut self: Pin<&mut Self>, url: String) {
+        if self.rust().offline || !self.as_mut().rust_mut().asked.insert(url.clone()) {
             return;
         }
         let qt = self.qt_thread();
@@ -765,25 +685,60 @@ impl qobject::SignatureEditor {
             let Some(bytes) = crate::thread_reader::remote_image(&url).await else {
                 return;
             };
-            let Ok(picked) = logo::read(bytes) else {
-                return;
-            };
-            let _ = qt.queue(move |mut editor| {
-                if editor.rust().open_generation != generation {
-                    return;
+            let _ = qt.queue(move |editor| {
+                if editor.rust().open_generation == generation {
+                    editor.image_fetched(url, bytes);
                 }
-                let data = preview::data_url(&picked.bytes, picked.mime);
-                editor.as_mut().rust_mut().known.insert(
-                    url,
-                    KnownLogo {
-                        data,
-                        name: String::new(),
-                        meta: String::new(),
-                    },
-                );
-                editor.refresh("paint", String::new());
             });
         });
+    }
+
+    /// An image of an older version's image host moves into the signature: the next save no longer
+    /// needs that host. Any other one stays where the person put it, and the preview shows it.
+    fn image_fetched(mut self: Pin<&mut Self>, url: String, bytes: Vec<u8>) {
+        let shown = embed::data_url(&bytes, "image/*");
+        match Image::read(bytes) {
+            Ok(image) if hyperbox_signature::is_hosted_image(&url) => {
+                let data = image.data_url();
+                self.as_mut().edit_with(|e| e.embed(&url, &data));
+            }
+            _ => {
+                self.as_mut().rust_mut().fetched.insert(url, shown);
+            }
+        }
+        self.refresh("paint", String::new());
+    }
+
+    /// The logo as the inspector shows it: its picture, its name and its size line.
+    fn show_logo(mut self: Pin<&mut Self>) {
+        let logo = self.edits().and_then(|e| e.sig.fields.logo.clone());
+        // Reading a large logo again on each key would hold the typing back.
+        let shown = logo
+            .as_ref()
+            .map(|l| (l.url.clone(), self.rust().fetched.contains_key(&l.url)));
+        if shown.is_some() && shown == self.rust().logo_shown {
+            return;
+        }
+        self.as_mut().rust_mut().logo_shown = shown;
+        let (name, meta, data) = match logo {
+            None => Default::default(),
+            Some(l) => {
+                let name = self.rust().logo_names.get(&l.url).cloned();
+                let own = Image::from_data_url(&l.url);
+                let meta = match &own {
+                    Some(image) => logo::meta(image),
+                    None => format!("{} × {}", l.width, l.height),
+                };
+                let data = match own {
+                    Some(_) => l.url,
+                    None => self.rust().fetched.get(&l.url).cloned().unwrap_or_default(),
+                };
+                (name.unwrap_or_else(|| "Logo".into()), meta, data)
+            }
+        };
+        self.as_mut().set_logo_name(QString::from(name.as_str()));
+        self.as_mut().set_logo_meta(QString::from(meta.as_str()));
+        self.set_logo_image(QString::from(data.as_str()));
     }
 
     fn look_for_sent(mut self: Pin<&mut Self>, suggest: bool) {
@@ -861,21 +816,20 @@ impl qobject::SignatureEditor {
         // The website's logo, when the signature has none: part of the start, not an edit.
         let logo = match (&site.logo, untouched) {
             (Some(bytes), true) if self.edits().is_some_and(|e| e.sig.fields.logo.is_none()) => {
-                logo::read(bytes.clone()).ok()
+                Image::read(bytes.clone()).ok()
             }
             _ => None,
         };
-        let logo = logo.map(|picked| {
+        let logo = logo.map(|image| {
             let name = hyperbox_signature::site::company_domain(&address).unwrap_or_default();
-            self.as_mut().set_logo_name(QString::from(name.as_str()));
-            self.as_mut().hold_logo(picked)
+            self.as_mut().named_logo(&image, name)
         });
         if untouched && let Some(e) = self.as_mut().rust_mut().edits.as_mut() {
             let mut next = match &found {
                 Some(f) => edit::with_found(&e.sig, &f.fields),
                 None => e.sig.clone(),
             };
-            edit::with_site(&mut next, &address, site.company.as_deref(), logo.clone());
+            edit::with_site(&mut next, &address, site.company.as_deref(), logo);
             *e = Edits::new(next, None);
         }
         match &found {
@@ -888,9 +842,6 @@ impl qobject::SignatureEditor {
         }
         if untouched && (found.is_some() || site != Site::default()) {
             self.as_mut().refresh("shape", String::new());
-        }
-        if logo.is_some() {
-            self.as_mut().upload();
         }
         if suggest && untouched && !self.rust().held {
             self.as_mut().set_writing_first(true);
@@ -978,146 +929,43 @@ impl qobject::SignatureEditor {
 
     fn remove_logo(mut self: Pin<&mut Self>) {
         self.as_mut().apply(|s| s.fields.logo = None, None);
-        self.as_mut().rust_mut().upload_generation += 1;
-        self.as_mut().set_logo_state(QString::default());
-        self.as_mut().set_logo_name(QString::default());
-        self.as_mut().set_logo_meta(QString::default());
-        self.as_mut().set_logo_image(QString::default());
+        self.rust_mut().logo_generation += 1;
     }
 
     fn choose_logo(mut self: Pin<&mut Self>, path: &QString) {
         let path = crate::file_url::local_path(&path.to_string());
         let generation = {
             let mut rust = self.as_mut().rust_mut();
-            rust.upload_generation += 1;
-            rust.upload_generation
+            rust.logo_generation += 1;
+            rust.logo_generation
         };
         self.as_mut().set_logo_error(QString::default());
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.as_mut().set_logo_name(QString::from(name.as_str()));
         self.send(Job::Logo { generation, path });
     }
 
-    fn take_logo(mut self: Pin<&mut Self>, picked: logo::Picked) {
-        let logo = self.as_mut().hold_logo(picked);
-        self.as_mut().apply(
-            |s| {
-                let size = s.fields.logo.as_ref().map_or(LogoSize::M, |l| l.size);
-                s.fields.logo = Some(Logo { size, ..logo });
-            },
-            None,
-        );
-        self.upload();
-    }
-
-    /// Keeps a logo's bytes for the preview and the upload, and gives its signature logo.
-    fn hold_logo(mut self: Pin<&mut Self>, picked: logo::Picked) -> Logo {
-        let url = preview::hosted_url(&picked.bytes, picked.ext);
-        let data = preview::data_url(&picked.bytes, picked.mime);
-        let meta = format!(
-            "{} × {} · {}",
-            picked.width,
-            picked.height,
-            logo::size_text(picked.bytes.len())
-        );
-        self.as_mut().set_logo_meta(QString::from(meta.as_str()));
-        self.as_mut().set_logo_image(QString::from(data.as_str()));
-        let name = self.logo_name().to_string();
-        self.as_mut().rust_mut().known.insert(
-            url.clone(),
-            KnownLogo {
-                data: data.clone(),
-                name,
-                meta: meta.clone(),
-            },
-        );
-        self.as_mut().rust_mut().picked = Some(PickedLogo {
-            bytes: picked.bytes,
-            local: LocalLogo {
-                url: url.clone(),
-                data,
-            },
-        });
-        let (width, height) = (picked.width, picked.height);
+    /// The image as the signature's logo, with the name the inspector shows for it.
+    fn named_logo(mut self: Pin<&mut Self>, image: &Image, name: String) -> Logo {
+        let url = image.data_url();
+        self.as_mut()
+            .rust_mut()
+            .logo_names
+            .insert(url.clone(), name);
         Logo {
             url,
-            width,
-            height,
+            width: image.width,
+            height: image.height,
             size: LogoSize::M,
         }
     }
 
-    fn retry_logo(self: Pin<&mut Self>) {
-        if self.rust().picked.is_some() {
-            self.upload();
-        }
-    }
-
-    /// Uploads the picked logo in the background.
-    fn upload(mut self: Pin<&mut Self>) {
-        let Some(picked) = self.rust().picked.clone() else {
-            return;
-        };
-        let generation = {
-            let mut rust = self.as_mut().rust_mut();
-            rust.upload_generation += 1;
-            rust.upload_generation
-        };
-        self.as_mut().set_logo_state(QString::from("up"));
-        self.as_mut().set_logo_error(QString::default());
-        let mode = self.upload_mode().to_string();
-        let qt = self.qt_thread();
-        service().spawn(async move {
-            let result = match mode.as_str() {
-                "hold" => std::future::pending().await,
-                "fail" => Err(()),
-                "ok" => Ok(picked.local.url.clone()),
-                _ => upload_bytes(picked.bytes.clone()).await,
-            };
-            let _ = qt.queue(move |editor| editor.uploaded(generation, result));
-        });
-    }
-
-    fn uploaded(mut self: Pin<&mut Self>, generation: u64, result: Result<String, ()>) {
-        if generation != self.rust().upload_generation {
-            return;
-        }
-        match result {
-            Ok(url) => {
-                // The host names an image by its bytes: the address is the one Hyperbox made.
-                if self
-                    .rust()
-                    .picked
-                    .as_ref()
-                    .is_some_and(|p| p.local.url != url)
-                {
-                    log::warn!("signature: the image host gave another address");
-                }
-                self.as_mut().set_logo_state(QString::default());
-                if self.rust().save_waits {
-                    self.as_mut().rust_mut().save_waits = false;
-                    self.start_save();
-                }
-            }
-            Err(()) => {
-                self.as_mut().set_logo_state(QString::from("failed"));
-                self.as_mut().set_logo_error(QString::from(
-                    "Hyperbox could not upload the logo. Check your connection, then try again.",
-                ));
-                if self.rust().save_waits {
-                    self.as_mut().rust_mut().save_waits = false;
-                    self.as_mut().set_saving(false);
-                    self.logo_choice_needed();
-                }
-            }
-        }
+    fn add_image(self: Pin<&mut Self>, path: &QString) {
+        let generation = self.rust().open_generation;
+        let path = crate::file_url::local_path(&path.to_string());
+        self.send(Job::Image { generation, path });
     }
 
     fn set_custom_html(self: Pin<&mut Self>, html: &QString) {
-        let html = html.to_string();
+        let html = embed::unpack(&html.to_string(), &self.rust().embedded);
         self.apply(
             |s| {
                 s.design = Design::Custom;
@@ -1223,7 +1071,7 @@ impl qobject::SignatureEditor {
             tools: true,
             answer_steps: ANSWER_STEPS,
             // The answer's own images are made before it shows: drawn, fetched or read from the
-            // run's folder, with their image host addresses.
+            // run's folder.
             finish: Box::new(move |mut answer, folder, tell| {
                 Box::pin(async move {
                     let asks = answer
@@ -1287,32 +1135,14 @@ impl qobject::SignatureEditor {
             return;
         };
         let read = result.and_then(|(answer, made, base)| {
-            let next = read_answer_with(&answer.value, &base, &made).inspect_err(|e| {
+            read_answer_with(&answer.value, &base, &made).inspect_err(|e| {
                 self.as_mut()
                     .log_line(&format!("Hyperbox did not use the answer: {e}."));
-            })?;
-            Ok((next, made))
+            })
         });
         if read.is_ok() {
             self.as_mut().log_line("Shown in the preview.");
         }
-        let read = read.map(|(next, made)| {
-            // The preview shows the new images from memory; Save uploads them.
-            for image in made {
-                let data = preview::data_url(&image.bytes, image.mime);
-                let rust = &mut self.as_mut().rust_mut();
-                rust.known.insert(
-                    image.url.clone(),
-                    KnownLogo {
-                        data,
-                        name: String::new(),
-                        meta: String::new(),
-                    },
-                );
-                rust.made.insert(image.url, image.bytes);
-            }
-            next
-        });
         match read {
             Ok(next) => {
                 let Some(before) = self.as_mut().edit_with(|e| {
@@ -1360,12 +1190,12 @@ impl qobject::SignatureEditor {
         self.set_ai_phase(QString::from("idle"));
     }
 
-    fn save(mut self: Pin<&mut Self>, without_logo: bool) -> QString {
+    fn save(mut self: Pin<&mut Self>) -> QString {
         let phase = self.rust().ai_phase.to_string();
         if phase == "suggesting" || phase == "changing" || self.rust().saving {
             return QString::from("busy");
         }
-        if !self.edits().is_some_and(Edits::dirty) && !without_logo {
+        if !self.edits().is_some_and(Edits::dirty) {
             return QString::from("nothing");
         }
         // The first save of a signature that had none makes it; every later one edits it.
@@ -1374,17 +1204,6 @@ impl qobject::SignatureEditor {
         } else {
             hyperbox_analytics::Feature::SignatureEdit
         };
-        match self.rust().logo_state.to_string().as_str() {
-            "up" => {
-                crate::analytics::used(used, hyperbox_analytics::Via::Settings);
-                self.as_mut().rust_mut().save_waits = true;
-                self.as_mut().set_saving(true);
-                return QString::from("waiting");
-            }
-            "failed" if !without_logo => return QString::from("logoFailed"),
-            "failed" => self.as_mut().remove_logo(),
-            _ => {}
-        }
         crate::analytics::used(used, hyperbox_analytics::Via::Settings);
         self.as_mut().set_saving(true);
         self.start_save();
@@ -1403,39 +1222,12 @@ impl qobject::SignatureEditor {
         });
     }
 
-    /// Uploads the link icons and AI's own images, then writes the stored form (the same bytes
-    /// give the same address, so a later save that finds the host sends them again).
-    fn store(self: Pin<&mut Self>, stored: Value, icons: Vec<Vec<u8>>) {
+    /// Writes the stored form. The images are in it: nothing leaves this computer.
+    fn store(self: Pin<&mut Self>, stored: Value) {
         let account = AccountId(self.rust().account as i64);
         let address = self.address().to_string();
-        let real_upload = self.upload_mode().is_empty();
-        // The images AI made that the saved mail shows go up with the icons.
-        let mail = stored
-            .get(sender::MAIL_HTML)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let mut icons = icons;
-        icons.extend(
-            self.rust()
-                .made
-                .iter()
-                .filter(|(url, _)| mail.contains(url.as_str()))
-                .map(|(_, bytes)| bytes.clone()),
-        );
         let qt = self.qt_thread();
         service().spawn(async move {
-            // The images go up first: the Settings card and the composer show the saved
-            // signature at once, from the image host, and an image still on its way was a gap
-            // that never filled. A failed upload does not stop the save (the same bytes give the
-            // same address, so the next save sends them again).
-            if real_upload {
-                for png in icons {
-                    if upload_bytes(png).await.is_err() {
-                        break;
-                    }
-                }
-            }
             let result = service()
                 .save_designed_signature(account, &address, stored)
                 .await;
@@ -1485,76 +1277,25 @@ impl qobject::SignatureEditor {
     }
 }
 
-/// The mail HTML of `sig` with its link icons on the image host, through the sanitizer (none:
-/// over 64 KB). The icons' addresses are the SHA-256 of their PNG, so they need no upload first.
+/// The mail HTML of `sig`, its images in it, through the sanitizer.
 pub(crate) fn mail_html(sig: &Signature) -> Option<String> {
-    let mut cache = IconCache::default();
-    preview::mail_html(sig, &preview::icons(sig, &mut cache))
+    preview::mail_html(sig, &mut IconCache::default()).ok()
 }
 
-/// The stored form of `sig` with its mail HTML (the `mail` key), and the link icons' PNG files
-/// that must be on the image host. `Err` says why in words for people.
-pub(crate) fn stored_with_mail(sig: &Signature) -> Result<(Value, Vec<Vec<u8>>), String> {
-    let mut cache = IconCache::default();
-    let set = preview::icons(sig, &mut cache);
-    let mail = preview::mail_html(sig, &set)
-        .ok_or_else(|| "The signature is too large. Hyperbox takes at most 64 KB.".to_owned())?;
-    let mut stored = sig.to_stored();
-    if let Some(o) = stored.as_object_mut() {
-        o.insert(sender::MAIL_HTML.into(), Value::String(mail));
-    }
-    Ok((stored, set.pngs))
+/// The stored form of `sig` with its mail HTML. `Err` says why in words for people.
+pub(crate) fn stored_with_mail(sig: &Signature) -> Result<Value, String> {
+    stored(sig, &mut IconCache::default())
 }
 
-/// Puts the link icons on the image host, in the background; the first failure stops the rest
-/// (the same bytes give the same address, so a later save sends them again).
-pub(crate) fn upload_icons(pngs: Vec<Vec<u8>>) {
-    if pngs.is_empty() {
-        return;
-    }
-    service().spawn(async move {
-        for png in pngs {
-            if upload_bytes(png).await.is_err() {
-                break;
-            }
-        }
-    });
-}
-
-/// One image to the image host with this install's key.
-async fn upload_bytes(bytes: Vec<u8>) -> Result<String, ()> {
-    let key = service().image_host_key().await.map_err(|e| {
-        log::warn!("signature: no image host key: {e}");
-    })?;
-    let host = hyperbox_signature::HttpImageHost::new(&key).map_err(|_| ())?;
-    host.upload(bytes).await.map(|h| h.url).map_err(|e| {
-        log::info!("signature: the upload failed: {e}");
-    })
+fn stored(sig: &Signature, cache: &mut IconCache) -> Result<Value, String> {
+    preview::mail_html(sig, cache)
+        .map(|mail| sig.to_stored_with_mail(&mail))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_the_hosted_images_of_a_design() {
-        let a = format!("{}{}.png", hyperbox_signature::IMAGE_HOST, "a".repeat(64));
-        let b = format!("{}{}.jpg", hyperbox_signature::IMAGE_HOST, "b".repeat(64));
-        let html = format!(
-            "<img src=\"{a}\"><img src='{b}'><img src=\"{a}\"><img src=\"https://example.com/x.png\"><img src=\"{}zz.png\">",
-            hyperbox_signature::IMAGE_HOST
-        );
-        assert_eq!(html_images(&html), [a.clone(), b]);
-        let mut sig = edit::start("Lina Haddad", "lina@acme.example.com");
-        sig.html = format!("<img src=\"{a}\">");
-        sig.fields.logo = Some(Logo {
-            url: a.clone(),
-            width: 1,
-            height: 1,
-            size: LogoSize::M,
-        });
-        assert_eq!(image_urls(&sig), [a], "the logo once");
-    }
 
     #[test]
     fn the_worker_draws_a_signature_and_its_glyphs() {
@@ -1566,7 +1307,7 @@ mod tests {
             tx.send(Job::Render {
                 generation,
                 sig: Box::new(sig.clone()),
-                images: Vec::new(),
+                fetched: HashMap::new(),
             })
             .unwrap();
         }
@@ -1614,17 +1355,16 @@ mod tests {
             &mut cache,
             &move |d| tx.send(d).is_ok(),
         );
-        let Ok(Done::Save(1, Ok((stored, icons)))) = rx.recv() else {
+        let Ok(Done::Save(1, Ok(stored))) = rx.recv() else {
             panic!("no save");
         };
         assert_eq!(stored["v"], 2);
+        let mail = hyperbox_signature::stored_mail(&stored).unwrap();
+        assert!(mail.contains("Lina Haddad"));
         assert!(
-            stored[sender::MAIL_HTML]
-                .as_str()
-                .unwrap()
-                .contains("Lina Haddad")
+            mail.contains("src=\"data:image/png;base64,"),
+            "the GitHub icon"
         );
-        assert_eq!(icons.len(), 1, "the GitHub icon goes up");
         let back = Signature::from_stored(&stored).unwrap();
         assert_eq!(back.fields.name, "Lina Haddad");
     }

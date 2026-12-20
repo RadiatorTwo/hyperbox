@@ -5,18 +5,26 @@
 //! is always kept (escaped); the content of an element that can hold no signature content
 //! (`script`, `style`, forms, frames, media, SVG) is dropped with it, and an unknown element
 //! keeps its content without its tag.
+//!
+//! An image comes from a public `https:` address, from the mail itself (`cid:`, when the caller
+//! attaches it) or from the signature: a base64 `data:` URL whose bytes are a PNG, JPEG or GIF
+//! ([`crate::embed`]). No other address, type or scheme passes.
 
 use std::collections::BTreeSet;
 
+use reqwest::Url;
+
 use crate::css;
+use crate::embed::{self, Images, MAX_IMAGES_BYTES};
 use crate::html::{self, Element, Node};
 use crate::links;
 
-/// The largest signature HTML Hyperbox stores or sends.
+/// The largest signature HTML Hyperbox stores or sends, without its embedded images (they have
+/// their own limits, [`embed::MAX_IMAGE_BYTES`] and [`MAX_IMAGES_BYTES`]).
 pub const MAX_BYTES: usize = 64 * 1024;
 
-/// The image host's address for a stored image.
-pub const IMAGE_HOST: &str = "https://r2.hyperbox.email/i/";
+/// Hyperbox's image host: signatures of older versions have their images there.
+const IMAGE_HOST: &str = "https://r2.hyperbox.email/i/";
 
 /// The field marks a signature's HTML may hold (`data-hb`).
 pub const MARKS: &[&str] = &["name", "title", "company", "role", "phone", "links", "logo"];
@@ -26,7 +34,7 @@ pub const MARKS: &[&str] = &["name", "title", "company", "role", "phone", "links
 pub struct Policy {
     /// `cid:` images the caller attaches to the mail (the Content-IDs, without `cid:`).
     pub cids: BTreeSet<String>,
-    /// When set, only these image addresses are allowed (each also on the image host): an AI
+    /// When set, only these image addresses are allowed (each also one that may pass): an AI
     /// design may use only the images Hyperbox gave it.
     pub only_images: Option<BTreeSet<String>>,
 }
@@ -41,13 +49,15 @@ pub struct Clean {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SanitizeError {
-    /// Over [`MAX_BYTES`].
+    /// Over [`MAX_BYTES`], or its images over [`MAX_IMAGES_BYTES`].
     TooLarge,
 }
 
 impl std::fmt::Display for SanitizeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The signature is too large: at most 64 KB of HTML.")
+        f.write_str(
+            "The signature is too large. Hyperbox takes at most 64 KB of HTML and 2 MB of images.",
+        )
     }
 }
 
@@ -55,19 +65,62 @@ impl std::error::Error for SanitizeError {}
 
 /// Sanitizes signature HTML.
 pub fn sanitize(input: &str, policy: &Policy) -> Result<Clean, SanitizeError> {
-    if input.len() > MAX_BYTES {
+    if input.len() > MAX_BYTES + 2 * MAX_IMAGES_BYTES {
         return Err(SanitizeError::TooLarge);
     }
-    let mut removed = 0;
-    let nodes = clean_nodes(html::parse(input), policy, &mut removed);
+    // The images leave the HTML first: the size cap is for the markup, and base64 is slow to
+    // read as HTML.
+    let mut images = Images::new();
+    let packed = embed::pack(input, &mut images);
+    if packed.len() > MAX_BYTES {
+        return Err(SanitizeError::TooLarge);
+    }
+    let mut state = State {
+        policy,
+        images,
+        removed: 0,
+    };
+    let nodes = clean_nodes(html::parse(&packed), &mut state);
+    let State {
+        images, removed, ..
+    } = state;
     let html = html::write(&nodes);
-    if html.len() > MAX_BYTES {
+    let embedded: usize = embed::refs(&html)
+        .iter()
+        .filter_map(|id| images.get(id))
+        .map(String::len)
+        .sum();
+    if html.len() > MAX_BYTES || embedded > MAX_IMAGES_BYTES {
         return Err(SanitizeError::TooLarge);
     }
-    Ok(Clean { html, removed })
+    Ok(Clean {
+        html: embed::unpack(&html, &images),
+        removed,
+    })
 }
 
-/// True for an image on the image host: `https://r2.hyperbox.email/i/<sha256>.<png|jpg|gif>`.
+struct State<'a> {
+    policy: &'a Policy,
+    /// The images the input holds itself.
+    images: Images,
+    removed: usize,
+}
+
+/// `url` as an image of a signature may name it: a public-looking `https:` address with no name
+/// or password in it.
+pub fn remote_image(url: &str) -> Option<String> {
+    if url.len() > 2048 || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let url = Url::parse(url).ok()?;
+    (url.scheme() == "https"
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.into())
+}
+
+/// True for an image an older Hyperbox put on its image host: `https://r2.hyperbox.email/i/<sha256>.<png|jpg|gif>`.
 pub fn is_hosted_image(url: &str) -> bool {
     let Some(name) = url.strip_prefix(IMAGE_HOST) else {
         return false;
@@ -152,22 +205,22 @@ fn dropped_whole(name: &str) -> bool {
     )
 }
 
-fn clean_nodes(nodes: Vec<Node>, policy: &Policy, removed: &mut usize) -> Vec<Node> {
+fn clean_nodes(nodes: Vec<Node>, state: &mut State) -> Vec<Node> {
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
         match node {
             Node::Text(t) => out.push(Node::Text(t)),
             Node::Element(e) => {
                 if allowed_element(&e.name) {
-                    if let Some(e) = clean_element(e, policy, removed) {
+                    if let Some(e) = clean_element(e, state) {
                         out.push(Node::Element(e));
                     } else {
-                        *removed += 1;
+                        state.removed += 1;
                     }
                 } else {
-                    *removed += 1;
+                    state.removed += 1;
                     if !dropped_whole(&e.name) {
-                        out.extend(clean_nodes(e.children, policy, removed));
+                        out.extend(clean_nodes(e.children, state));
                     }
                 }
             }
@@ -176,20 +229,20 @@ fn clean_nodes(nodes: Vec<Node>, policy: &Policy, removed: &mut usize) -> Vec<No
     out
 }
 
-fn clean_element(e: Element, policy: &Policy, removed: &mut usize) -> Option<Element> {
+fn clean_element(e: Element, state: &mut State) -> Option<Element> {
     let name = e.name;
     let mut attrs = Vec::new();
     for (attr, value) in e.attrs {
-        match clean_attr(&name, &attr, &value, policy, removed) {
+        match clean_attr(&name, &attr, &value, state) {
             Some(v) => attrs.push((attr, v)),
-            None => *removed += 1,
+            None => state.removed += 1,
         }
     }
     // An image with no allowed address shows nothing: it goes.
     if name == "img" && !attrs.iter().any(|(n, _)| n == "src") {
         return None;
     }
-    let children = clean_nodes(e.children, policy, removed);
+    let children = clean_nodes(e.children, state);
     Some(Element {
         name,
         attrs,
@@ -205,13 +258,7 @@ fn digits(v: &str, percent: bool) -> Option<String> {
 }
 
 /// The value an attribute keeps, or `None` when it goes.
-fn clean_attr(
-    element: &str,
-    attr: &str,
-    value: &str,
-    policy: &Policy,
-    removed: &mut usize,
-) -> Option<String> {
+fn clean_attr(element: &str, attr: &str, value: &str, state: &mut State) -> Option<String> {
     let table_part = matches!(
         element,
         "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th"
@@ -222,7 +269,7 @@ fn clean_attr(
             let decls = css::parse(value);
             let total = decls.len();
             let kept: Vec<css::Decl> = decls.into_iter().filter(css::allowed).collect();
-            *removed += total - kept.len();
+            state.removed += total - kept.len();
             (!kept.is_empty()).then(|| css::write(&kept))
         }
         "data-hb" => MARKS
@@ -235,7 +282,7 @@ fn clean_attr(
         .then(|| value.trim().to_ascii_lowercase()),
         "title" if element != "img" => Some(value.chars().take(200).collect()),
         "href" if element == "a" => clean_href(value),
-        "src" if element == "img" => clean_src(value, policy),
+        "src" if element == "img" => clean_src(value, state),
         "alt" if element == "img" => Some(value.chars().take(200).collect()),
         "width" | "height" if element == "img" || table_part => digits(value, element != "img"),
         "align" if table_part || matches!(element, "div" | "p" | "img") => {
@@ -272,22 +319,27 @@ fn clean_href(value: &str) -> Option<String> {
     (ok && links::href(&v).as_deref() == Some(v.as_str())).then_some(v)
 }
 
-fn clean_src(value: &str, policy: &Policy) -> Option<String> {
+fn clean_src(value: &str, state: &mut State) -> Option<String> {
     let v = value.trim();
     if let Some(cid) = v.strip_prefix("cid:") {
-        return policy.cids.contains(cid).then(|| v.to_owned());
+        return state.policy.cids.contains(cid).then(|| v.to_owned());
     }
-    let allowed = is_hosted_image(v)
-        && policy
-            .only_images
-            .as_ref()
-            .is_none_or(|only| only.contains(v));
-    allowed.then(|| v.to_owned())
+    let only = state.policy.only_images.as_ref();
+    let given = |url: &str| only.is_none_or(|only| only.contains(url));
+    // An image of the input has its reference here; one written so that `pack` could not see it
+    // (`&#100;ata:`) gets one now.
+    let packed = embed::pack_url(v, &mut state.images);
+    if let Some(url) = embed::ref_id(&packed).and_then(|id| state.images.get(id)) {
+        return given(url).then_some(packed);
+    }
+    let url = remote_image(v)?;
+    (given(v) || given(&url)).then_some(url)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::tests::{data, png};
 
     fn img(n: char) -> String {
         format!("{IMAGE_HOST}{}.png", n.to_string().repeat(64))
@@ -329,9 +381,6 @@ mod tests {
             clean("<a href=\"mailto:lina@example.com\" target=_blank>t</a>"),
             "<a href=\"mailto:lina@example.com\">t</a>"
         );
-        assert_eq!(clean("<img src=\"https://example.com/x.png\">x"), "x");
-        assert_eq!(clean("<img src=\"data:image/png;base64,AAAA\">x"), "x");
-        assert_eq!(clean(&format!("<img src=\"{IMAGE_HOST}abc.png\">x")), "x");
         assert_eq!(clean("<img src=\"cid:logo\">x"), "x");
         assert_eq!(
             clean(
@@ -353,22 +402,108 @@ mod tests {
     }
 
     #[test]
+    fn images_come_from_https_or_from_the_signature_itself() {
+        let data = data(1);
+        for good in [
+            data.as_str(),
+            "https://example.com/logo.png",
+            "https://example.com/logo.svg?size=2&amp;v=1",
+            &img('a'),
+        ] {
+            let html = format!("<img src=\"{good}\" alt=\"Acme\">x");
+            assert_eq!(clean(&html), html);
+        }
+        let body = data.split_once(',').unwrap().1;
+        for bad in [
+            "http://example.com/x.png",
+            "//example.com/x.png",
+            "/x.png",
+            "x.png",
+            "file:///C:/logo.png",
+            "https://",
+            "https://lina:secret@example.com/x.png",
+            "https://example.com/a b.png",
+            "https://example.com/\u{1}x.png",
+            "javascript:alert(1)",
+            "ftp://example.com/x.png",
+            "blob:https://example.com/x",
+            "data:image/png;base64,AAAA",
+            "data:image/png,x",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+",
+            &format!("data:text/html;base64,{body}"),
+            "hb-embedded:0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(clean(&format!("<img src=\"{bad}\">x")), "x", "{bad}");
+        }
+        // Only an image takes these: never a link, a background or another element.
+        assert_eq!(clean(&format!("<a href=\"{data}\">t</a>")), "<a>t</a>");
+        assert_eq!(
+            clean(&format!("<div src=\"{data}\">t</div>")),
+            "<div>t</div>"
+        );
+        assert_eq!(
+            clean(&format!("<div style=\"background:url({data})\">t</div>")),
+            "<div>t</div>"
+        );
+        // Written so that a search for "data:" does not see it, it is checked all the same.
+        assert_eq!(
+            clean(&format!("<img src=\"&#100;{}\">", &data[1..])),
+            format!("<img src=\"{data}\">")
+        );
+        assert_eq!(
+            clean("<img src=\"&#100;ata:image/svg+xml;base64,PHN2Zy8+\">x"),
+            "x"
+        );
+    }
+
+    #[test]
+    fn embedded_images_have_their_own_cap() {
+        // The header says 1 × 1; the rest fills it up.
+        let image = |n: u8| {
+            let mut b = png(n);
+            b.resize(900 << 10, n);
+            embed::data_url(&b, "image/png")
+        };
+        let html = |n: u8| format!("<img src=\"{}\">", image(n));
+        let two = html(1) + &html(2);
+        assert_eq!(clean(&two), two, "over 64 KB of images is no HTML size");
+        let three = two.clone() + &html(3);
+        assert_eq!(
+            sanitize(&three, &Policy::default()),
+            Err(SanitizeError::TooLarge)
+        );
+        let again = html(1).repeat(3);
+        assert_eq!(
+            sanitize(&again, &Policy::default()),
+            Err(SanitizeError::TooLarge),
+            "the same image counts each time"
+        );
+    }
+
+    #[test]
     fn cids_and_image_lists() {
         let policy = Policy {
             cids: ["logo@x".to_owned()].into(),
-            only_images: Some([img('a')].into()),
+            only_images: Some([img('a'), data(1)].into()),
         };
         let html = format!(
-            "<img src=\"cid:logo@x\"><img src=\"{}\"><img src=\"{}\"><img src=\"cid:other\">",
+            "<img src=\"cid:logo@x\"><img src=\"{}\"><img src=\"{}\"><img src=\"cid:other\"><img src=\"{}\"><img src=\"{}\">",
             img('a'),
-            img('b')
+            img('b'),
+            data(1),
+            data(2)
         );
         let out = sanitize(&html, &policy).unwrap();
         assert_eq!(
             out.html,
-            format!("<img src=\"cid:logo@x\"><img src=\"{}\">", img('a'))
+            format!(
+                "<img src=\"cid:logo@x\"><img src=\"{}\"><img src=\"{}\">",
+                img('a'),
+                data(1)
+            )
         );
-        assert_eq!(out.removed, 4);
+        assert_eq!(out.removed, 6);
     }
 
     #[test]
@@ -415,7 +550,8 @@ mod tests {
     /// attribute, and nothing panics.
     #[test]
     fn fuzz() {
-        const PIECES: &[&str] = &[
+        let whole = data(7);
+        let pieces: &[&str] = &[
             "<",
             ">",
             "/",
@@ -464,6 +600,12 @@ mod tests {
             "<iframe>",
             "expression(",
             "https://r2.hyperbox.email/i/",
+            "data:image/png;base64,",
+            "data:image/svg+xml;base64,",
+            "iVBORw0KGgo=",
+            whole.as_str(),
+            "hb-embedded:",
+            "0123456789abcdef0123456789abcdef",
             "<textarea>",
             "</textarea >",
             "<math>",
@@ -481,7 +623,7 @@ mod tests {
         for _ in 0..4000 {
             let n = (next() % 40) as usize;
             let input: String = (0..n)
-                .map(|_| PIECES[(next() % PIECES.len() as u64) as usize])
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
                 .collect();
             let out = sanitize(&input, &Policy::default()).unwrap().html;
             // The other readers of untrusted HTML and text never panic either.
@@ -514,8 +656,17 @@ mod tests {
                 }
                 if bad == "javascript:" || bad == "url(" {
                     html::walk(&html::parse(&out), &mut |e| {
-                        for (_, v) in &e.attrs {
+                        for (n, v) in &e.attrs {
                             let v = v.to_ascii_lowercase();
+                            if n == "src" {
+                                // A path may say anything; the scheme may not.
+                                let ok = v.starts_with("https://")
+                                    || embed::Image::from_data_url(&v).is_some()
+                                    || embed::Image::from_data_url(&whole).is_some()
+                                        && v == whole.to_ascii_lowercase();
+                                assert!(ok, "{input:?} -> {out:?}");
+                                continue;
+                            }
                             assert!(!v.contains(bad), "{input:?} -> {out:?}");
                         }
                     });

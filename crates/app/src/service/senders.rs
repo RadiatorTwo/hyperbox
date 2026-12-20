@@ -194,34 +194,6 @@ impl Service {
         .await
     }
 
-    /// This install's key for the image host (`hbi_` and 32 random bytes in base64url), made on
-    /// first use and kept in the keyring.
-    pub async fn image_host_key(&self) -> Result<String> {
-        use base64::Engine;
-        use hyperbox_auth::{INSTALL_SECRETS, SecretKind};
-        let secrets = self
-            .secrets
-            .clone()
-            .ok_or_else(|| Error::Storage("Hyperbox has no keyring here.".into()))?;
-        if let Some(key) = secrets
-            .load(INSTALL_SECRETS, SecretKind::ImageHostKey)
-            .await?
-        {
-            return Ok(key);
-        }
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes)
-            .map_err(|_| Error::Storage("Hyperbox could not make a key.".into()))?;
-        let key = format!(
-            "hbi_{}",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-        );
-        secrets
-            .store(INSTALL_SECRETS, SecretKind::ImageHostKey, &key)
-            .await?;
-        Ok(key)
-    }
-
     /// Reads Gmail's send-as addresses of a Google Account and fills in what is not set.
     pub async fn import_gmail_identities(&self, id: AccountId) -> Result<()> {
         let account = self

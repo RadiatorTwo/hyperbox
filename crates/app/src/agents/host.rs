@@ -1361,7 +1361,7 @@ impl Host for AppHost {
 
     /// The same paths as the account page and the signature window (docs/adr/0023): switches
     /// alone change only the switches, in either form; any other change saves the model with its
-    /// mail HTML, and the link icons go to the image host.
+    /// mail HTML.
     async fn set_signature(&self, account: AccountId, input: SignatureInput) -> Result<Written> {
         let s = self.s();
         let found = s
@@ -1408,10 +1408,9 @@ impl Host for AppHost {
                 .map_err(Error::Invalid)?
             {
                 Some(sig) => {
-                    let (stored, icons) =
+                    let stored =
                         crate::signature_editor::stored_with_mail(&sig).map_err(Error::Invalid)?;
                     s.save_stored_signature(account, &address, stored).await?;
-                    crate::signature_editor::upload_icons(icons);
                     false
                 }
                 None => {

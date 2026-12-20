@@ -125,7 +125,7 @@ Item {
                   test.win.leave()
                   main.requestActivate()
                   test.win.editor.sentFixture = "hold"
-                  test.win.editor.uploadMode = "hold"
+                  test.win.editor.offline = true
                   test.sending.sentFixture = JSON.stringify([0, 1, 2].map(i => "Hi,\n\nNote " + i + ".\n\n-- \nSam Rivera\nHyperbox\n+1 555 0100"))
                   test.click(test.sending.addressSelect.trigger)
               } },

@@ -13,6 +13,7 @@ use hyperbox_ai::{AiError, Limits, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::embed::{self, Images};
 use crate::html;
 use crate::links;
 use crate::model::{Accent, Builtin, Design, Fields, Link, LinkStyle, Logo, LogoSize, Signature};
@@ -62,7 +63,7 @@ The person can ask for any content, and you add it: a confidentiality notice, a 
 - Only these elements: table, tbody, tr, td, th, div, span, p, br, b, strong, i, em, u, s, small, hr, a, img.
 - Inline style attributes only. No script, no style element, no class or id, no forms, no SVG, no web fonts, no background images, no url() in CSS, no position, flex or grid, no margin on tables.
 - Links use https:, mailto: or tel: only.
-- Images: the logo address in the data exactly as given, an image already in the current signature exactly as given, or an image of your own from "images" (see Images). No other image address.
+- Images: the logo address in the data exactly as given, an image already in the current signature exactly as given (an address that starts with hb-embedded: is an image that the signature holds), or an image of your own from "images" (see Images). No other image address.
 
 # Images
 Beyond the logo, a design may use up to 12 images of its own, whatever suits the person and their request: another company's or brand's logo, a photo or avatar, a monogram, an emblem or seal, a mark beside the name, brand icons, badges, a banner, a divider ornament. Each goes in "images" with an "id" and an "alt", and is used in the HTML as <img src="hb-image:ID" alt="…" style="display:block;border:0"> with the size you want. Give exactly one source and null for the others:
@@ -70,7 +71,7 @@ Beyond the logo, a design may use up to 12 images of its own, whatever suits the
 - "file": a file you saved in your working folder (only when you have tools, see Tools): a plain name such as "yahoo.png".
 - "svg": a drawing you write: one <svg> with a viewBox, shapes and paths only. Text in an SVG is not drawn (there are no fonts): draw letters as paths. No <image>, no links, no scripts, no CSS. Hyperbox draws it as a PNG.
 - "url": a public https: address of an image that exists for sure. PNG, JPEG, GIF or SVG, at most 1 MB. Do not guess addresses: a wrong one is a missing image.
-Hyperbox makes each image, puts it on its own image host, and removes an image it could not make. Set the size in the HTML at the size it shows (a height is enough for most), and save files at about twice that size, so they stay sharp. Never put an address outside Hyperbox's image host in the HTML: images go through "images". An "images" list may be empty.
+Hyperbox makes each image, embeds it in the signature, and removes an image it could not make. Set the size in the HTML at the size it shows (a height is enough for most), and save files at about twice that size, so they stay sharp. Never put a new image address or a data: URL in the HTML: new images go through "images". An "images" list may be empty.
 
 # Field parts
 Mark the parts that hold a field, so Hyperbox can fill in the person's later edits of that field and keep your design (unmarked content stays exactly as you wrote it):
@@ -199,9 +200,17 @@ fn task(prompt: String) -> Task {
     }
 }
 
+/// HTML as a prompt holds it: with a reference in the place of each embedded image. AI gets no
+/// picture, and a prompt of megabytes would not run.
+fn without_images(html: &str) -> String {
+    embed::pack(html, &mut Images::new())
+}
+
 fn logo_json(logo: &Option<Logo>) -> Value {
     match logo {
-        Some(l) => json!({"url": l.url, "width": l.width, "height": l.height}),
+        Some(l) => {
+            json!({"url": embed::pack_url(&l.url, &mut Images::new()), "width": l.width, "height": l.height})
+        }
         None => Value::Null,
     }
 }
@@ -230,7 +239,7 @@ pub const ANSWER_STEPS: &[(&str, &str)] = &[
 const TOOLS_PROMPT: &str = r#"
 
 # Tools
-You have your normal tools, with full freedom: the shell and every program on this computer, web search and web fetch, and files. Use them as much as the signature needs: find the right logo or photo on the web, download it, resize, crop, trim, recolour or convert it, draw or compose images, check your work. (ImageMagick `magick` or `convert`, `rsvg-convert`, Python and others may be installed; check with `command -v`, and install nothing.) Your working folder is yours: save the files you make there, and name each image you use in "images" with "file" (a plain name such as "nick-logo.png"; PNG, JPEG or GIF of at most 1 MB). Hyperbox uploads them to its image host. Do not change the person's own files outside the folder."#;
+You have your normal tools, with full freedom: the shell and every program on this computer, web search and web fetch, and files. Use them as much as the signature needs: find the right logo or photo on the web, download it, resize, crop, trim, recolour or convert it, draw or compose images, check your work. (ImageMagick `magick` or `convert`, `rsvg-convert`, Python and others may be installed; check with `command -v`, and install nothing.) Your working folder is yours: save the files you make there, and name each image you use in "images" with "file" (a plain name such as "nick-logo.png"; PNG, JPEG or GIF of at most 1 MB). Hyperbox embeds them in the signature. Do not change the person's own files outside the folder."#;
 
 /// The task with tools: the run works in `folder` (made by the caller, removed after) with the
 /// tool's own tools, longer limits, and a brief that says so.
@@ -251,9 +260,9 @@ pub fn suggest_task(facts: &Facts) -> Task {
         "links": links_json(&facts.links),
         "title": facts.title,
         "phone": facts.phone,
-        "current_html": facts.current,
+        "current_html": facts.current.as_deref().map(without_images),
         "signature_found_in_sent_mail": facts.found.as_deref().map(without_addresses),
-        "previous_suggestion": facts.previous,
+        "previous_suggestion": facts.previous.as_deref().map(without_images),
     });
     let another = if facts.previous.is_some() {
         " The person saw the previous suggestion and asked for another: make a clearly different \
@@ -278,7 +287,7 @@ pub fn change_task(current: &Signature, words: &str) -> Task {
     let f = &current.fields;
     let data = json!({
         "design": design,
-        "current_html": current_html(current),
+        "current_html": without_images(&current_html(current)),
         "name": f.name,
         "title": f.title,
         "company": f.company,
@@ -449,13 +458,18 @@ pub fn read_answer_with(
         let mut allowed: BTreeSet<String> = logo.iter().map(|l| l.url.clone()).collect();
         html::walk(&html::parse(&base.html), &mut |e| {
             if e.name == "img"
-                && let Some(src) = e.attr("src").filter(|s| sanitize::is_hosted_image(s))
+                && let Some(src) = e.attr("src")
             {
-                allowed.insert(src.to_owned());
+                allowed.insert(src.trim().to_owned());
             }
         });
         allowed.extend(made.iter().map(|m| m.url.clone()));
-        ai_html(&raw.html, allowed)?
+        // The prompt showed an embedded image by its reference: the answer gets the image back.
+        let mut images = Images::new();
+        for url in &allowed {
+            embed::pack_url(url, &mut images);
+        }
+        ai_html(&embed::unpack(&raw.html, &images), allowed)?
     } else {
         String::new()
     };
@@ -504,6 +518,7 @@ fn ai_html(input: &str, allowed: BTreeSet<String>) -> Result<String, AiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::embed::tests::data;
     use crate::render::tests::{hosted, lina};
 
     fn facts() -> Facts {
@@ -550,6 +565,47 @@ mod tests {
             "logo_size": "l",
             "images": []
         })
+    }
+
+    #[test]
+    fn an_embedded_image_goes_to_ai_as_a_reference_and_comes_back() {
+        let mut base = lina(Builtin::Side);
+        base.design = Design::Ai;
+        base.html = format!(
+            "<img data-hb=\"logo\" src=\"{}\"><img src=\"{}\"><div data-hb=\"name\">Lina</div>",
+            data(1),
+            data(2)
+        );
+        base.fields.logo.as_mut().unwrap().url = data(1);
+        let facts = Facts {
+            logo: base.fields.logo.clone(),
+            previous: Some(base.html.clone()),
+            current: Some(current_html(&base)),
+            ..facts()
+        };
+        for prompt in [
+            change_task(&base, "Smaller").prompt,
+            suggest_task(&facts).prompt,
+        ] {
+            assert!(!prompt.contains("base64"), "{prompt}");
+            assert!(prompt.contains("hb-embedded:"), "{prompt}");
+            assert!(!prompt.contains('@'), "{prompt}");
+        }
+        // The answer uses the references of the prompt.
+        let mut a = answer();
+        a["html"] = Value::String(without_images(&base.html));
+        let s = read_answer(&a, &base).unwrap();
+        assert!(s.html.contains(&data(1)) && s.html.contains(&data(2)));
+        assert!(!s.html.contains("hb-embedded:"), "{}", s.html);
+        // A reference or an image that nobody gave is refused.
+        for foreign in [
+            format!("hb-embedded:{}", "0".repeat(32)),
+            data(3),
+            "https://example.com/pixel.gif".into(),
+        ] {
+            a["html"] = format!("<div data-hb=\"name\">Lina</div><img src=\"{foreign}\">").into();
+            assert!(read_answer(&a, &base).is_err(), "{foreign}");
+        }
     }
 
     #[test]
@@ -698,11 +754,7 @@ mod tests {
 
     #[test]
     fn made_images_and_the_current_ones_are_allowed_others_are_not() {
-        let made = images::Made {
-            url: hosted('d'),
-            bytes: vec![],
-            mime: "image/png",
-        };
+        let made = images::Made { url: hosted('d') };
         let mut base = facts().base();
         base.design = Design::Ai;
         base.html = format!("<div data-hb=\"name\">L</div><img src=\"{}\">", hosted('c'));

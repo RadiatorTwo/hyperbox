@@ -88,6 +88,7 @@ fn snapshot(
         subject: request.subject.trim().to_string(),
         text: body.text,
         html: body.html,
+        attachments: body.images,
         in_reply_to,
         references,
         ..Default::default()

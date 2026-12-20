@@ -4,7 +4,7 @@
 
 use hyperbox_signature::{
     Accent, Builtin, Design, Fields, Link, LinkKind, LinkStyle, Logo, LogoSize, Preset, Signature,
-    default_words, kind_of,
+    default_words, embed, kind_of,
 };
 use serde_json::{Value, json};
 
@@ -78,6 +78,26 @@ impl Edits {
         let previous = self.history.pop()?;
         self.typing = None;
         Some(std::mem::replace(&mut self.sig, previous))
+    }
+
+    /// Puts `data` in the place of the image address `url` everywhere, Undo included: the same
+    /// picture, so it is no edit.
+    pub fn embed(&mut self, url: &str, data: &str) {
+        let swap = |html: &mut String| {
+            *html = embed::map_sources(html, |src| (src == url).then(|| data.to_owned()));
+        };
+        for sig in std::iter::once(&mut self.sig)
+            .chain(self.saved.as_mut())
+            .chain(&mut self.history)
+        {
+            swap(&mut sig.html);
+            if let Some(logo) = sig.fields.logo.as_mut().filter(|l| l.url == url) {
+                logo.url = data.to_owned();
+            }
+        }
+        if let Some(html) = self.ai_html.as_mut() {
+            swap(html);
+        }
     }
 
     /// A copy of the signature with `edit` applied.
@@ -230,7 +250,8 @@ pub fn model(edits: &Edits) -> Value {
         "company": f.company,
         "phone": f.phone,
         "links": links,
-        "logo": f.logo.as_ref().map(|l| json!({ "url": l.url, "width": l.width, "height": l.height })),
+        // Without its address: it can hold a whole image, and this goes to QML on each key.
+        "logo": f.logo.as_ref().map(|l| json!({ "width": l.width, "height": l.height })),
     })
 }
 
@@ -412,6 +433,27 @@ mod tests {
     }
 
     #[test]
+    fn an_image_that_moves_into_the_signature_is_no_edit() {
+        let url = "https://example.com/i/a.png";
+        let mut old = sig();
+        old.html = format!("<img src=\"{url}\"><a href=\"{url}\">x</a>");
+        old.fields.logo = Some(Logo {
+            url: url.into(),
+            width: 1,
+            height: 1,
+            size: LogoSize::M,
+        });
+        let mut e = Edits::new(old.clone(), Some(old));
+        e.embed(url, "data:x");
+        assert!(!e.dirty());
+        assert_eq!(e.sig.fields.logo.as_ref().unwrap().url, "data:x");
+        assert_eq!(
+            e.sig.html,
+            format!("<img src=\"data:x\"><a href=\"{url}\">x</a>")
+        );
+    }
+
+    #[test]
     fn the_ai_design_stays_after_a_built_in_one() {
         let mut ai = sig();
         ai.design = Design::Ai;
@@ -462,7 +504,7 @@ mod tests {
     #[test]
     fn the_website_fills_the_start_only() {
         let logo = Logo {
-            url: "https://r2.hyperbox.email/i/a.png".into(),
+            url: "https://example.com/logo.png".into(),
             width: 180,
             height: 180,
             size: LogoSize::M,

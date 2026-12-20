@@ -542,8 +542,9 @@ fn settings_tools() -> Vec<Tool> {
                 signature, change its `fields`, `design` (plain, side or top), `accent` (indigo, \
                 blue, teal, green, amber, rose or #rrggbb), `link_style` or `logo_size`: \
                 Hyperbox makes its HTML again. `text` or `html` replaces it with the person's own \
-                HTML (Hyperbox removes scripts, forms, unsafe links and images that are not on \
-                its image host). Empty text or `remove` removes the signature. What is left out \
+                HTML (Hyperbox removes scripts, forms and unsafe links, and keeps an image with an \
+                `https:` address, a base64 `data:` URL of a PNG, JPEG or GIF, or an `hb-embedded:` \
+                address from `get_signatures`). Empty text or `remove` removes the signature. What is left out \
                 stays. Hyperbox adds it to new mail, and to replies and forwards when \
                 `for_replies` is on. The result has an `undo` id.",
             needs: &[Action::Signatures],

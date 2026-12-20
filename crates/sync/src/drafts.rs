@@ -183,6 +183,25 @@ fn load_files(db: &Connection, key: &str) -> Result<Vec<DraftAttachment>> {
         .db()
 }
 
+/// Keeps only the parts the composer made itself (the images of a signature). One goes when the
+/// HTML no longer shows it (the original's HTML stands in its place) or when a file of the editor
+/// has its Content-ID (the quoted mail has the same signature).
+fn keep_made(draft: &mut Draft, files: &[DraftAttachment]) {
+    let html = draft.html.as_deref().unwrap_or_default();
+    draft.attachments.retain(|made| {
+        made.content_id.as_deref().is_some_and(|cid| {
+            html.contains(&format!("cid:{cid}"))
+                && !files.iter().any(|f| f.content_id.as_deref() == Some(cid))
+        })
+    });
+}
+
+/// Adds the editor's files to the parts the composer made.
+fn add_files(draft: &mut Draft, files: Vec<DraftAttachment>) {
+    keep_made(draft, &files);
+    draft.attachments.extend(files);
+}
+
 fn file_positions(db: &Connection, key: &str) -> Result<Vec<i64>> {
     db.prepare_cached("SELECT pos FROM draft_files WHERE key=? ORDER BY pos")
         .db()?
@@ -261,7 +280,7 @@ fn apply_original(draft: &mut Draft, original: &Draft) {
 fn install_original(db: &Connection, mut editor: EditorDraft, mut original: Draft) -> Result<()> {
     let files = std::mem::take(&mut original.attachments);
     apply_original(&mut editor.content, &original);
-    editor.content.attachments.clear();
+    keep_made(&mut editor.content, &files);
     write(db, &editor, Some(&original))?;
     store_files(
         db,
@@ -465,7 +484,7 @@ impl Queue {
         row.map(|(key, revision, updated, raw)| {
             let mut draft: Option<Draft> = raw.as_deref().map(parse).transpose()?;
             if let Some(d) = &mut draft {
-                d.attachments = load_files(&self.conn, &key)?;
+                add_files(d, load_files(&self.conn, &key)?);
             }
             Ok(MirrorDraft {
                 key,
@@ -920,7 +939,7 @@ impl Engine {
                 if let Some(original) = original {
                     apply_original(&mut draft, &parse(&original)?);
                 }
-                draft.attachments = load_files(&s.queue.conn, &lookup)?;
+                add_files(&mut draft, load_files(&s.queue.conn, &lookup)?);
                 Ok((draft, revision))
             })
             .await?;
@@ -1043,6 +1062,48 @@ mod tests {
         let tombstone = q.pending_draft(account, 22).unwrap().unwrap();
         assert!(tombstone.draft.is_none());
         assert_eq!(tombstone.revision, 23);
+    }
+
+    #[test]
+    fn the_images_of_a_signature_stay_beside_the_files_of_the_draft() {
+        let part = |name: &str, cid: Option<&str>| DraftAttachment {
+            name: name.into(),
+            mime_type: "image/png".into(),
+            content_id: cid.map(str::to_owned),
+            data: name.into(),
+        };
+        let mut d = editor(1, "signed");
+        d.content.html =
+            Some("<img src=\"cid:logo@x\"><img src=\"cid:seal@x\"><img src=\"cid:mine@x\">".into());
+        d.content.attachments = vec![
+            part("logo", Some("logo@x")),
+            part("seal", Some("seal@x")),
+            part("gone", Some("gone@x")),
+        ];
+        let files = [
+            part("plan.pdf", None),
+            part("mine", Some("mine@x")),
+            // A quoted mail with the same signature brings the same image.
+            part("quoted seal", Some("seal@x")),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let mut q = Queue::open(&tmp.path().join("queue.sqlite3")).unwrap();
+        persist(&mut q, d, None);
+        store_files(
+            &q.conn,
+            "a",
+            files.iter().enumerate().map(|(i, f)| (i as i64, f)),
+        )
+        .unwrap();
+        let copy = q.pending_draft(AccountId(1), i64::MAX).unwrap().unwrap();
+        let names: Vec<String> = copy
+            .draft
+            .unwrap()
+            .attachments
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["logo", "plan.pdf", "mine", "quoted seal"]);
     }
 
     #[test]

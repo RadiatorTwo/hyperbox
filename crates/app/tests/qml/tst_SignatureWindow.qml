@@ -13,7 +13,8 @@ import "../../../ui/tests/support/reveal.js" as Scroll
 // a custom colour; HTML makes it own HTML and "Use a design again" asks first; Undo; Cancel asks
 // before it drops changes; Ctrl Enter saves (the composer's reader gets the mail HTML) and the
 // window opens again as "Signature" with no search; "Turn on AI" opens Settings › AI; the tip
-// closes for good. Uploads never reach the network (`uploadMode`).
+// closes for good. A logo from a file is in the saved mail HTML, an image goes into the HTML at the
+// cursor as a short reference, and nothing reaches the network (`offline`).
 Item {
     id: test
     readonly property bool busy: driver.busy
@@ -40,6 +41,8 @@ Item {
     }
     function key(k, modifiers) { events.keyClick(k, modifiers ?? Qt.NoModifier, -1) }
     function type(text) { for (const c of text) events.keyClickChar(c, Qt.NoModifier, -1) }
+    readonly property string logoFile: Qt.resolvedUrl("fake-ai/signature/acme-logo.png").toString()
+    function code() { return named("signatureCode")?.getText(0, 99999) ?? "" }
     function accounts() { return JSON.parse(MailService.accountsJson) }
     function model() { return JSON.parse(win.editor.modelJson) }
     function mark(pane) { return findBy(win.paper, c => c.pane === pane && c.activeFocusOnTab !== undefined) }
@@ -79,11 +82,11 @@ Item {
             { what: "the account page", until: () => test.page.visible && !test.pages.stack.busy && test.sending.visible,
               then: () => {
                   // The window is made once and kept: made here, its search reads this fixture
-                  // (never the store) and an upload never ends.
+                  // (never the store) and no image is fetched.
                   main.editSignature(test.first.id, test.first.tone, test.first.address, "")
                   test.win.leave()
                   test.win.editor.sentFixture = JSON.stringify([0, 1, 2].map(i => "Hi,\n\nNote " + i + ".\n\nBest,\nLina\n\n" + test.block))
-                  test.win.editor.uploadMode = "hold"
+                  test.win.editor.offline = true
               } },
             { what: "Make a signature", until: () => !test.win.visible && test.sending.makeButton.visible, then: () => test.click(test.sending.makeButton) },
             { what: "the signature window opens", until: () => !!test.win && test.win.visible,
@@ -152,6 +155,23 @@ Item {
                   code.cursorPosition = code.length
                   test.type(" ")
               } },
+            { what: "own HTML, and a picture from a file", until: () => test.model().design === "custom" && !!test.named("signatureAddImage"),
+              then: () => {
+                  check(test.named("signatureCode").getText(0, 99999).indexOf("<img") < 0, "no image before")
+                  test.win.editor.addImage(test.logoFile)
+              } },
+            { what: "its code is at the cursor, as a reference", until: () => /<img src="hb-embedded:[0-9a-f]+" width="\d+" height="\d+" alt="acme-logo"/.test(test.code()),
+              then: () => {
+                  check(test.code().indexOf("base64") < 0, "no base64 in the code")
+                  test.win.editor.addImage(test.logoFile + ".txt")
+              } },
+            { what: "the preview draws it", until: () => test.win.paper.settled && test.win.paper.front.html.indexOf("src=\"data:image/png;base64,") > 0 && test.win.paper.front.loaded === test.win.paper.front.html },
+            { what: "a file that is no image is refused", until: () => test.win.toast.visible,
+              then: () => {
+                  check(test.win.toast.message === "Hyperbox could not read this file.", "it says why: " + test.win.toast.message)
+                  // It covers the AI tip, which a later step clicks.
+                  test.win.toast.dismiss()
+              } },
             { what: "an edit makes it own HTML", until: () => test.model().design === "custom",
               then: () => test.click(test.named("signatureHtml")) },
             { what: "the inspector says so", until: () => !!test.named("signatureDesignAgain"),
@@ -170,12 +190,21 @@ Item {
             { what: "Keep editing", until: () => !test.win.discardDialog.visible && test.win.visible,
               then: () => {
                   test.win.editor.useDesignAgain()
+                  test.win.editor.chooseLogo(test.logoFile)
+              } },
+            { what: "a logo from a file", until: () => !!test.model().logo,
+              then: () => {
+                  check(test.win.editor.logoName === "acme-logo.png", "its name: " + test.win.editor.logoName)
+                  check(/^\d+ × \d+ · \d+ K?B$/.test(test.win.editor.logoMeta), "its size: " + test.win.editor.logoMeta)
+                  check(test.win.editor.logoImage.startsWith("data:image/png;base64,"), "its picture")
+                  test.win.contentItem.forceActiveFocus()
                   test.key(Qt.Key_Return, Qt.ControlModifier)
               } },
             { what: "Ctrl Enter saves and closes", until: () => !test.win.visible,
               then: () => {
                   const own = test.accounts().find(a => a.id === test.first.id).addresses.find(a => a.own)
-                  check((own.signature?.stored?.mail ?? "").indexOf("Lina Haddad Jr") >= 0, "the composer reads the saved mail HTML: " + JSON.stringify(own.signature))
+                  check((own.signature?.stored?.mail ?? "").indexOf("Lina Haddad Jr") >= 0, "the composer reads the saved mail HTML: " + JSON.stringify(own.signature).slice(0, 2000))
+                  check(JSON.stringify(own.signature).indexOf("r2.hyperbox.email") < 0, "no image host")
               } },
             { what: "the saved signature shows", until: () => test.sending.editButton.visible,
               then: () => test.click(test.sending.editButton) },
@@ -185,6 +214,7 @@ Item {
                   check(test.model().name === "Lina Haddad Jr" && test.model().accent === "#2f8f5b", "as saved: " + test.win.editor.modelJson)
                   check(!test.win.editor.looking && test.win.editor.startNote === "", "no search for a saved signature")
                   check(!test.win.editor.dirty, "nothing to save")
+                  check(!!test.model().logo && test.win.editor.logoImage.startsWith("data:image/png;base64,"), "its logo came back")
                   test.click(test.named("signatureTurnOnAi"))
               } },
             { what: "Turn on AI closes the sheet and opens Settings › AI", until: () => !test.win.visible && test.pages.aiPage.visible && test.pages.section === qsTr("AI"),

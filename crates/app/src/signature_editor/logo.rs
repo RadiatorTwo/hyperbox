@@ -1,137 +1,102 @@
-//! A logo the person picks: its format and size from its bytes (no Qt; the window reads it on
-//! its worker thread). The image host takes PNG, JPEG and GIF up to 1 MB and 2048 px a side.
+//! An image file the person picks, for the logo or for their own HTML: why one cannot be used, in
+//! the words the window shows (no Qt; the window reads it on its worker thread).
 
-use hyperbox_signature::MAX_IMAGE_BYTES;
+use std::path::Path;
 
-/// A logo file, read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Picked {
-    pub bytes: Vec<u8>,
-    pub ext: &'static str,
-    pub mime: &'static str,
-    pub width: u32,
-    pub height: u32,
-}
+use hyperbox_signature::embed::{Image, ImageError, MAX_IMAGE_BYTES};
 
-/// Why a file cannot be a logo, in the words the window shows.
-pub fn read(bytes: Vec<u8>) -> Result<Picked, &'static str> {
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err("The logo is too large. Use an image of at most 1 MB.");
-    }
-    let (ext, mime, size) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        ("png", "image/png", png_size(&bytes))
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        ("gif", "image/gif", gif_size(&bytes))
-    } else if bytes.starts_with(&[0xff, 0xd8]) {
-        ("jpg", "image/jpeg", jpeg_size(&bytes))
+/// Reads a picked file.
+pub fn read(path: &Path) -> Result<Image, String> {
+    const UNREADABLE: &str = "Hyperbox could not read this file.";
+    // Its size first: any file can be picked.
+    let size = std::fs::metadata(path).map_err(|_| UNREADABLE)?.len();
+    let image = if size > MAX_IMAGE_BYTES as u64 {
+        Err(ImageError::TooLarge)
     } else {
-        return Err("Use a PNG, JPEG or GIF image for the logo.");
+        Image::read(std::fs::read(path).map_err(|_| UNREADABLE)?)
     };
-    let (width, height) = size.ok_or("Hyperbox could not read this image.")?;
-    if width == 0 || height == 0 {
-        return Err("Hyperbox could not read this image.");
-    }
-    if width > 2048 || height > 2048 {
-        return Err("The logo is too large. Use an image of at most 2048 px on each side.");
-    }
-    Ok(Picked {
-        bytes,
-        ext,
-        mime,
-        width,
-        height,
-    })
+    image.map_err(|e| refused(e).to_owned())
 }
 
-fn be32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
-fn png_size(b: &[u8]) -> Option<(u32, u32)> {
-    (b.get(12..16)? == b"IHDR").then_some(())?;
-    Some((be32(b, 16)?, be32(b, 20)?))
-}
-
-fn gif_size(b: &[u8]) -> Option<(u32, u32)> {
-    let w = u16::from_le_bytes(b.get(6..8)?.try_into().ok()?);
-    let h = u16::from_le_bytes(b.get(8..10)?.try_into().ok()?);
-    Some((w.into(), h.into()))
-}
-
-/// The size in the first start-of-frame segment.
-fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
-    let mut at = 2;
-    while at + 4 <= b.len() {
-        if b[at] != 0xff {
-            return None;
+fn refused(error: ImageError) -> &'static str {
+    match error {
+        ImageError::TooLarge => "The image is too large. Use an image of at most 1 MB.",
+        ImageError::TooWide => {
+            "The image is too large. Use an image of at most 2048 px on each side."
         }
-        let marker = b[at + 1];
-        if marker == 0xff {
-            at += 1;
-            continue;
-        }
-        let len = u16::from_be_bytes([b[at + 2], b[at + 3]]) as usize;
-        let sof = matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
-        if sof {
-            let h = u16::from_be_bytes(b.get(at + 5..at + 7)?.try_into().ok()?);
-            let w = u16::from_be_bytes(b.get(at + 7..at + 9)?.try_into().ok()?);
-            return Some((w.into(), h.into()));
-        }
-        if len < 2 {
-            return None;
-        }
-        at += 2 + len;
+        ImageError::Format => "Use a PNG, JPEG or GIF image.",
+        ImageError::Broken => "Hyperbox could not read this image.",
     }
-    None
 }
 
-/// "64 KB", as the logo pane shows a file's size.
-pub fn size_text(bytes: usize) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else {
-        format!("{} KB", bytes.div_ceil(1024))
-    }
+/// "256 × 128 · 64 KB", as the logo pane shows an image.
+pub fn meta(image: &Image) -> String {
+    let size = match image.bytes.len() {
+        n if n < 1024 => format!("{n} B"),
+        n => format!("{} KB", n.div_ceil(1024)),
+    };
+    format!("{} × {} · {size}", image.width, image.height)
+}
+
+/// The code of an image the person adds to their own HTML: at most 320 px wide, named as its
+/// file.
+pub fn code(image: &Image, file: &str) -> String {
+    let width = image.width.min(320);
+    let height = (image.height * width).div_ceil(image.width);
+    let alt = Path::new(file)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(
+        "<img src=\"{}\" width=\"{width}\" height=\"{height}\" alt=\"{}\" style=\"display:block;border:0\">",
+        image.data_url(),
+        hyperbox_signature::escape(&alt)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn png(w: u32, h: u32) -> Vec<u8> {
-        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        b.extend(w.to_be_bytes());
-        b.extend(h.to_be_bytes());
-        b.extend([8, 6, 0, 0, 0]);
+    fn gif(width: [u8; 2], height: u8) -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend([width[0], width[1], height, 0]);
         b
     }
 
     #[test]
-    fn reads_the_three_formats() {
-        let p = read(png(256, 128)).unwrap();
-        assert_eq!((p.ext, p.width, p.height), ("png", 256, 128));
-        let mut gif = b"GIF89a".to_vec();
-        gif.extend([64, 0, 32, 0]);
-        assert_eq!(read(gif).unwrap().width, 64);
-        let jpeg = vec![
-            0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8, 0, 48, 0, 96, 3,
-        ];
-        let p = read(jpeg).unwrap();
-        assert_eq!((p.ext, p.width, p.height), ("jpg", 96, 48));
+    fn a_picked_file_is_an_image_or_says_why_not() {
+        let file = std::env::temp_dir().join(format!("hb-logo-{}", std::process::id()));
+        let pick = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            read(&file)
+        };
+        assert_eq!(meta(&pick(&gif([64, 0], 32)).unwrap()), "64 × 32 · 10 B");
+        let mut large = gif([64, 0], 32);
+        large.resize(65_000, 0);
+        assert_eq!(meta(&pick(&large).unwrap()), "64 × 32 · 64 KB");
+        large.resize(MAX_IMAGE_BYTES + 1, 0);
+        assert!(pick(&large).unwrap_err().contains("1 MB"));
+        assert!(pick(&gif([0, 16], 32)).unwrap_err().contains("2048 px"));
+        assert!(pick(b"<svg></svg>").unwrap_err().contains("PNG"));
+        assert!(pick(&[0xff, 0xd8]).unwrap_err().contains("could not read"));
+        std::fs::remove_file(&file).unwrap();
+        assert!(read(&file).unwrap_err().contains("this file"));
     }
 
     #[test]
-    fn refuses_what_the_host_refuses() {
-        assert!(read(b"<svg></svg>".to_vec()).is_err());
-        assert!(read(png(4096, 10)).is_err());
-        assert!(read(vec![0x89; MAX_IMAGE_BYTES + 1]).is_err());
-        assert!(read(b"\x89PNG\r\n\x1a\n".to_vec()).is_err(), "cut short");
-        assert!(read(vec![0xff, 0xd8, 0xff]).is_err(), "cut short");
-    }
-
-    #[test]
-    fn sizes() {
-        assert_eq!(size_text(65_000), "64 KB");
-        assert_eq!(size_text(10), "10 B");
+    fn the_code_of_a_picked_image_holds_the_image() {
+        let image = Image::read(gif([128, 2], 200)).unwrap();
+        let code = code(&image, "Acme \"new\".final.gif");
+        assert!(
+            code.starts_with(&format!("<img src=\"{}\"", image.data_url())),
+            "{code}"
+        );
+        assert!(
+            code.contains("width=\"320\" height=\"100\" alt=\"Acme &quot;new&quot;.final\""),
+            "{code}"
+        );
+        let clean = hyperbox_signature::sanitize(&code, &Default::default()).unwrap();
+        assert_eq!((clean.html, clean.removed), (code, 0));
     }
 }
